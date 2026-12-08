@@ -1051,7 +1051,7 @@ void hybrid_flash_attention_bf16(
     // Fast Tensor Core m16n8k16 GQA 8:1 Shared-KV Split-KV FlashDecoding for T=1 AND spec-verify (2 <= T <= 32)
     // across BOTH 16 global layers (FP8 or BF16!) AND 48 local 512-window layers!
     const int eff_kv_all = is_local_ring ? std::min(past_len + num_tokens, window_size) : (past_len + num_tokens);
-    if (num_tokens <= 32 && split_scratch != nullptr && (num_q_heads == num_kv_heads * 8) && eff_kv_all >= 1) {
+    if (num_tokens <= 64 && split_scratch != nullptr && (num_q_heads == num_kv_heads * 8) && eff_kv_all >= 1) {
         int num_splits = std::max(1, is_local_ring ? std::min(4, (eff_kv_all + 63) / 64)
                                                    : std::min(64, (eff_kv_all + 191) / 192));
         if (num_tokens <= 8) {

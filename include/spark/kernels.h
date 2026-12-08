@@ -115,6 +115,7 @@ void ergo_precompute_spherical_ab(
     cudaStream_t stream);
 
 // Vectorized fast path using precomputed alpha/beta (zero expf/sqrtf during inference!)
+// Optional fused per-row FP8 E4M3 quantization of next_out_bf16 eliminates 128 quant launches + 16 GB DRAM reads!
 void ergo_spherical_residual_norm_ab(
     const __nv_bfloat16* branch_bf16,
     const float* residual_in,
@@ -129,7 +130,10 @@ void ergo_spherical_residual_norm_ab(
     int num_tokens,
     int hidden_size,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    void* next_out_fp8 = nullptr,
+    float* next_out_fp8_scale = nullptr,
+    int fp8_padded_rows = 0);
 
 // High-occupancy custom BF16->FP32 Router GEMM for small-M decode (T <= 16, N % 8 == 0, gate_kernel [K, N])
 void ergo_router_gemm_smallm(
@@ -199,7 +203,8 @@ struct Exl3ExpertTask {
     const half* dn_suh;
     const half* dn_svh;
     int32_t offset;  // starting row in packed [total_pairs] buffers
-    int32_t m;       // number of tokens routed to this expert (0 = inactive, 1 <= m <= 16)
+    int32_t m;       // number of tokens routed to this expert (0 = inactive)
+    const float* expert_norm_w = nullptr;  // optional [hidden] F32 per-expert output RMSNorm weight
 };
 
 // Zero-sync 100% GPU-driven MoE task builder for decode / speculative verify (T <= 16, num_local_experts <= 64):
@@ -413,6 +418,137 @@ void ergo_dequant_f32_rowcol(
     void* out,                 // [real_rows, cols] BF16 or FP32
     int real_rows, int cols,
     DType out_dtype,
+    cudaStream_t stream);
+
+// 2x lower DRAM bandwidth BF16-intermediate FP8 dequant (exact same exponent range as FP32) + optional fused ReLU^2!
+void ergo_dequant_bf16_rowcol(
+    const __nv_bfloat16* c_bf16, // [padded_rows, cols]
+    const float* row_scales,     // [padded_rows]
+    const float* col_scales,     // [cols]
+    __nv_bfloat16* out_bf16,     // [real_rows, cols]
+    int real_rows, int cols,
+    bool apply_relu2,
+    cudaStream_t stream);
+
+// Fused BF16-intermediate FP8 dequant + exact BF16 ReLU^2 + per-row FP8 E4M3 quant (eliminates intermediate BF16 DRAM!)
+void ergo_dequant_bf16_relu2_quant_fp8(
+    const __nv_bfloat16* c_bf16, // [padded_rows, cols]
+    const float* in_row_scales,  // [padded_rows] (may alias out_row_scales!)
+    const float* col_scales,     // [cols]
+    void* out_fp8,               // [padded_rows, cols] __nv_fp8_e4m3 (rows >= real_rows zeroed)
+    float* out_row_scales,       // [padded_rows] (rows >= real_rows set to 0.0f)
+    int real_rows, int padded_rows, int cols,
+    cudaStream_t stream);
+
+void ergo_f32_to_bf16(
+    const float* src,
+    __nv_bfloat16* dst,
+    size_t count,
+    cudaStream_t stream);
+
+// ===================== Fused FP8 m16n8k32 (Blackwell sm_121) Zero-Sync Prefill EXL3 Kernels =====================
+// Fused gather + input Hadamard rotation + per-row FP8 E4M3 quantization (zero host sync via grid_pairs!)
+void exl3_grouped_gather_rot_in_fp8(
+    const __nv_bfloat16* x,          // [T, K]
+    const Exl3ExpertTask* tasks,     // [num_active]
+    const int32_t* pair_task_idx,    // [max_pairs] (-1 sentinel terminates)
+    const int32_t* pair_tok_ids,     // [max_pairs]
+    void* xh_fp8_packed,             // [max_pairs, K] __nv_fp8_e4m3
+    float* xh_scales,                // [max_pairs] F32
+    int max_pairs, int K,
+    cudaStream_t stream,
+    int grid_pairs = 0);
+
+// Zero-sync per-row FP16 -> FP8 quantization for packed mid_rot buffers (pair_task_idx < 0 terminates!)
+void exl3_grouped_quant_f16_to_fp8(
+    const half* src_f16,             // [max_pairs, K]
+    const int32_t* pair_task_idx,    // [max_pairs] (-1 sentinel terminates)
+    void* dst_fp8,                   // [max_pairs, K] __nv_fp8_e4m3
+    float* dst_scales,               // [max_pairs] F32
+    int max_pairs, int K,
+    cudaStream_t stream,
+    int grid_pairs = 0);
+
+// Zero-sync 1-launch Fused EXL3->FP8 m16n8k32 (BM=128 & BM=64, BN=128, KT=64) Prefill Up+ReLU^2+Rot & Down+Scatter!
+void exl3_grouped_prefill128_fp8_up_relu2_rot(
+    const void* xh_fp8_packed,
+    const float* in_scales,
+    const Exl3ExpertTask* tasks,
+    const Exl3PrefillTile* tiles,
+    half* mid_rot_packed,
+    int num_tiles, int K, int N, int bpw,
+    cudaStream_t stream,
+    int grid_tiles = 0,
+    int min_m = 1);
+
+void exl3_grouped_prefill128_fp8_down_scatter(
+    const void* mid_fp8_packed,
+    const float* mid_scales,
+    const Exl3ExpertTask* tasks,
+    const Exl3PrefillTile* tiles,
+    const int32_t* pair_tok_ids,
+    const int32_t* pair_slot_ids,
+    __nv_bfloat16* expert_slots,
+    int num_tiles, int K, int N, int top_k, int bpw,
+    cudaStream_t stream,
+    int grid_tiles = 0,
+    int min_m = 1);
+
+void exl3_grouped_prefill64_fp8_up_relu2_rot(
+    const void* xh_fp8_packed,
+    const float* in_scales,
+    const Exl3ExpertTask* tasks,
+    const Exl3PrefillTile* tiles,
+    half* mid_rot_packed,
+    int num_tiles, int K, int N, int bpw,
+    cudaStream_t stream,
+    int grid_tiles = 0,
+    int tile_bm_arg = 64);
+
+void exl3_grouped_prefill64_fp8_down_scatter(
+    const void* mid_fp8_packed,
+    const float* mid_scales,
+    const Exl3ExpertTask* tasks,
+    const Exl3PrefillTile* tiles,
+    const int32_t* pair_tok_ids,
+    const int32_t* pair_slot_ids,
+    __nv_bfloat16* expert_slots,
+    int num_tiles, int K, int N, int top_k, int bpw,
+    cudaStream_t stream,
+    int grid_tiles = 0,
+    int tile_bm_arg = 64);
+
+// Unpack EXL3 MCG trellis [K/16, N/16, bpw*16] directly to row-major W_fp8[N_slice, K] (4-8 MiB L2-hot, scaled x32.0f!)
+void exl3_unpack_to_fp8_nk(
+    const uint16_t* trellis,
+    void* w_fp8_nk,
+    int K, int N, int bpw,
+    cudaStream_t stream,
+    int n_off = 0, int N_slice = 0);
+
+// Fused up_proj epilogue: FWHT_128 * (in_scale * HAD_SCALE / 32 * up_svh) -> BF16 -> ReLU^2 -> BF16 -> * dn_suh -> FWHT_128 -> FP8!
+void exl3_epilogue_up_relu2_rot_fp8(
+    const __nv_bfloat16* c_bf16,     // [m, N] (N = 4096)
+    const float* in_scales,          // [m]
+    const half* up_svh,              // [N]
+    const half* dn_suh,              // [N]
+    void* mid_fp8_out,               // [m, N] __nv_fp8_e4m3
+    float* mid_scales_out,           // [m] F32
+    int m, int N,
+    cudaStream_t stream);
+
+// Fused down_proj epilogue: FWHT_128 * (mid_scale * HAD_SCALE / 32 * dn_svh) -> BF16 -> per-expert RMSNorm -> * top_w -> direct BF16 accum into branch_bf16[tok]!
+// 100% race-free without atomics because every token routed to a single expert is unique!
+void exl3_epilogue_down_rmsnorm_accum(
+    const __nv_bfloat16* c_bf16,     // [m, H] (H = 8192)
+    const float* mid_scales,         // [m]
+    const half* dn_svh,              // [H]
+    const float* expert_norm_w,      // [H] F32
+    const int32_t* tok_ids,          // [m]
+    const int32_t* slot_ids,         // [m]
+    const float* top_weights,        // [T, top_k]
+    __nv_bfloat16* branch_bf16,      // [T, H] BF16 accumulator (d_branch_ptr directly!)
+    int m, int H, int top_k, float eps,
     cudaStream_t stream);
 
 // Exact reference dequantization of an EXL3 MCG matrix [K, N] to FP32 (for unit tests)

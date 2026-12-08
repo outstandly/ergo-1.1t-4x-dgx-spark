@@ -81,12 +81,15 @@ void ErgoDSpark::gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, void*
 }
 
 void ErgoDSpark::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
-                          int M, int N, int K, DType c_dtype) {
+                          int M, int N, int K, DType c_dtype, bool pre_quantized) {
     const int M_pad = (M <= 16) ? 16 : ((M + 15) & ~15);
-    kernels::ergo_quant_bf16_to_fp8_per_row(
-        A, d_fp8_a_.data(), d_fp8_a_scale_.as<float>(), M, M_pad, K, stream_);
+    if (!pre_quantized) {
+        kernels::ergo_quant_bf16_to_fp8_per_row(
+            A, d_fp8_a_.data(), d_fp8_a_scale_.as<float>(), M, M_pad, K, stream_);
+    }
 
-    PlanKey key{M_pad, N, K, DType::FP8_E4M3};
+    const bool out_bf16 = (c_dtype == DType::BF16);
+    PlanKey key{M_pad, N, K, c_dtype, /*is_fp8=*/true};
     auto it = plan_cache_.find(key);
     if (it == plan_cache_.end()) {
         GemmPlan p;
@@ -101,7 +104,8 @@ void ErgoDSpark::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
             p.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &one_ptr, sizeof(one_ptr)));
         SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.b_desc, CUDA_R_8F_E4M3, K, N, K));
         SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.a_desc, CUDA_R_8F_E4M3, K, M_pad, K));
-        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&p.c_desc, CUDA_R_32F, N, M_pad, N));
+        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(
+            &p.c_desc, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, N, M_pad, N));
 
         cublasLtMatmulPreference_t pref = nullptr;
         SPARK_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
@@ -151,9 +155,15 @@ void ErgoDSpark::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
         d_fp8_c_f32_.data(), p.c_desc, d_fp8_c_f32_.data(), p.c_desc,
         &p.algo, lt_workspace_->data(), lt_workspace_->bytes(), stream_));
 
-    kernels::ergo_dequant_f32_rowcol(
-        d_fp8_c_f32_.as<float>(), d_fp8_a_scale_.as<float>(), W.scale.as<float>(),
-        C, M, N, c_dtype, stream_);
+    if (out_bf16) {
+        kernels::ergo_dequant_bf16_rowcol(
+            d_fp8_c_f32_.as<__nv_bfloat16>(), d_fp8_a_scale_.as<float>(), W.scale.as<float>(),
+            static_cast<__nv_bfloat16*>(C), M, N, /*apply_relu2=*/false, stream_);
+    } else {
+        kernels::ergo_dequant_f32_rowcol(
+            d_fp8_c_f32_.as<float>(), d_fp8_a_scale_.as<float>(), W.scale.as<float>(),
+            C, M, N, c_dtype, stream_);
+    }
 }
 
 void ErgoDSpark::load(const std::string& dspark_dir, const ModelConfig& target_cfg,
@@ -669,7 +679,7 @@ ErgoDSpark::DraftTree ErgoDSpark::propose_tree(
     int max_draft_depth,
     float temperature) {
     const int n_draft = std::clamp(max_draft_depth, 1, BLOCK_SIZE);
-    const int node_cap = std::clamp(max_tree_nodes, 2, MAX_TREE_NODES);
+    const int node_cap = std::clamp(max_tree_nodes, 2, 32);
     const bool use_conf = (!conf_weight_.empty() && conf_threshold_ > 0.0f);
     const int world = comm_->world_size();
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
@@ -690,14 +700,19 @@ ErgoDSpark::DraftTree ErgoDSpark::propose_tree(
     kernels::dspark_f32_to_bf16(d_h_f32_.as<float>(), d_h_.as<__nv_bfloat16>(),
                                 static_cast<size_t>(n_draft) * hidden_, stream_);
 
+    const int M_pad = (n_draft <= 16) ? 16 : ((n_draft + 15) & ~15);
     for (int l = 0; l < num_layers_; ++l) {
         auto& dl = layers_[l];
         kernels::dspark_rmsnorm_bf16(d_h_.as<__nv_bfloat16>(),
                                      (l == 0) ? nullptr : d_delta_.as<__nv_bfloat16>(),
                                      dl.input_norm.as<__nv_bfloat16>(), d_normed_.as<__nv_bfloat16>(),
-                                     n_draft, hidden_, eps_, stream_);
+                                     n_draft, hidden_, eps_, stream_,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_.data() : nullptr,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                                     M_pad);
         if (use_fp8_) {
-            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.qkv_fp8, d_qkv_.data(), n_draft, local_qkv_dim, hidden_);
+            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.qkv_fp8, d_qkv_.data(), n_draft, local_qkv_dim, hidden_,
+                     DType::BF16, /*pre_quantized=*/(hidden_ == 8192));
         } else {
             gemm_bf16(d_normed_.as<__nv_bfloat16>(), dl.qkv_proj.as<__nv_bfloat16>(),
                       d_qkv_.data(), n_draft, local_qkv_dim, hidden_);
@@ -725,9 +740,13 @@ ErgoDSpark::DraftTree ErgoDSpark::propose_tree(
                               static_cast<size_t>(n_draft) * hidden_, DType::BF16, stream_);
         kernels::dspark_rmsnorm_bf16(d_h_.as<__nv_bfloat16>(), d_delta_.as<__nv_bfloat16>(),
                                      dl.post_norm.as<__nv_bfloat16>(), d_normed_.as<__nv_bfloat16>(),
-                                     n_draft, hidden_, eps_, stream_);
+                                     n_draft, hidden_, eps_, stream_,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_.data() : nullptr,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                                     M_pad);
         if (use_fp8_) {
-            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.gate_up_fp8, d_gate_up_.data(), n_draft, 2 * local_inter_, hidden_);
+            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.gate_up_fp8, d_gate_up_.data(), n_draft, 2 * local_inter_, hidden_,
+                     DType::BF16, /*pre_quantized=*/(hidden_ == 8192));
         } else {
             gemm_bf16(d_normed_.as<__nv_bfloat16>(), dl.gate_up_proj.as<__nv_bfloat16>(),
                       d_gate_up_.data(), n_draft, 2 * local_inter_, hidden_);
@@ -744,16 +763,21 @@ ErgoDSpark::DraftTree ErgoDSpark::propose_tree(
                               static_cast<size_t>(n_draft) * hidden_, DType::BF16, stream_);
     }
 
+    const bool lm_fp8 = (use_fp8_ && target_lm_head_fp8 && !target_lm_head_fp8->empty());
     kernels::dspark_rmsnorm_bf16(d_h_.as<__nv_bfloat16>(), d_delta_.as<__nv_bfloat16>(),
                                  final_norm_.as<__nv_bfloat16>(), d_normed_.as<__nv_bfloat16>(),
-                                 n_draft, hidden_, eps_, stream_);
+                                 n_draft, hidden_, eps_, stream_,
+                                 (lm_fp8 && hidden_ == 8192) ? d_fp8_a_.data() : nullptr,
+                                 (lm_fp8 && hidden_ == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                                 M_pad);
     if (use_conf) {
         kernels::dspark_conf_base(d_normed_.as<__nv_bfloat16>(), conf_weight_.as<__nv_bfloat16>(),
                                   d_base_conf_.as<float>(), n_draft, hidden_, conf_bias_, stream_);
     }
-    if (use_fp8_ && target_lm_head_fp8 && !target_lm_head_fp8->empty()) {
+    if (lm_fp8) {
         gemm_fp8(d_normed_.as<__nv_bfloat16>(), *target_lm_head_fp8,
-                 d_logits_.data(), n_draft, vocab_count, hidden_, DType::FP32);
+                 d_logits_.data(), n_draft, vocab_count, hidden_, DType::FP32,
+                 /*pre_quantized=*/(hidden_ == 8192));
     } else {
         gemm_bf16(d_normed_.as<__nv_bfloat16>(), target_lm_head,
                   d_logits_.data(), n_draft, vocab_count, hidden_, DType::FP32);
@@ -882,6 +906,7 @@ ErgoDSpark::DraftTree ErgoDSpark::propose_tree(
             if (p != u - 1) tree.has_branches = true;
             tree.last_spine_node = u;
             tree.last_spine_cp = spine_cp;
+            tree.last_spine_step_p = use_conf ? step_p[0] : 1.0f;
             next_beams[next_nb++] = {u, spine_cp, true};
         }
 
@@ -985,7 +1010,17 @@ int ErgoDSpark::extend_tree_chain2(
     const __nv_bfloat16* target_lm_head,
     const FP8Weight* target_lm_head_fp8,
     int vocab_start, int vocab_count) {
-    if (!loaded_ || tree.num_nodes != BLOCK_SIZE + 1 || tree.has_branches) return 0;
+    if (!loaded_ || !tree.spine_survived_8 || tree.num_nodes >= MAX_CHAIN_SIZE) return 0;
+    // Trace the 9-token primary spine back from last_spine_node -> root (supports BOTH linear & branched trees!)
+    int32_t spine_toks[BLOCK_SIZE + 1];
+    int s_idx = BLOCK_SIZE;
+    int cur_n = tree.last_spine_node;
+    while (cur_n >= 0 && s_idx >= 0) {
+        spine_toks[s_idx--] = tree.tokens[cur_n];
+        cur_n = tree.parents[cur_n];
+    }
+    if (s_idx != -1) return 0;
+
     const bool use_conf = (!conf_weight_.empty() && conf_threshold_ > 0.0f);
     const int world = comm_->world_size();
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim_));
@@ -994,10 +1029,10 @@ int ErgoDSpark::extend_tree_chain2(
     int32_t* d_pair_idx = reinterpret_cast<int32_t*>(d_argmax_send_.as<float>() + 1);
     const __nv_bfloat16* conf_w_markov = use_conf ? (conf_weight_.as<__nv_bfloat16>() + hidden_) : nullptr;
 
-    // Feed real unmasked [anchor, d_1 .. d_8, MASK x 7] into ONE M=16 W8A8 FP8 5-layer pass (~6.0 ms!)
+    // Feed real unmasked [spine[0..8], MASK x 7] into ONE M=16 W8A8 FP8 5-layer pass (~5.8 ms!)
     constexpr int B = MAX_CHAIN_SIZE;
     int32_t* h_toks = d_block_toks_.host_as<int32_t>();
-    for (int i = 0; i <= BLOCK_SIZE; ++i) h_toks[i] = tree.tokens[i];
+    for (int i = 0; i <= BLOCK_SIZE; ++i) h_toks[i] = spine_toks[i];
     for (int i = BLOCK_SIZE + 1; i < B; ++i) h_toks[i] = MASK_TOKEN_ID;
 
     kernels::ergo_embedding_lookup(
@@ -1013,9 +1048,13 @@ int ErgoDSpark::extend_tree_chain2(
         kernels::dspark_rmsnorm_bf16(d_h_.as<__nv_bfloat16>(),
                                      (l == 0) ? nullptr : d_delta_.as<__nv_bfloat16>(),
                                      dl.input_norm.as<__nv_bfloat16>(), d_normed_.as<__nv_bfloat16>(),
-                                     B, hidden_, eps_, stream_);
+                                     B, hidden_, eps_, stream_,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_.data() : nullptr,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                                     B);
         if (use_fp8_) {
-            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.qkv_fp8, d_qkv_.data(), B, local_qkv_dim, hidden_);
+            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.qkv_fp8, d_qkv_.data(), B, local_qkv_dim, hidden_,
+                     DType::BF16, /*pre_quantized=*/(hidden_ == 8192));
         } else {
             gemm_bf16(d_normed_.as<__nv_bfloat16>(), dl.qkv_proj.as<__nv_bfloat16>(),
                       d_qkv_.data(), B, local_qkv_dim, hidden_);
@@ -1043,9 +1082,13 @@ int ErgoDSpark::extend_tree_chain2(
                               static_cast<size_t>(B) * hidden_, DType::BF16, stream_);
         kernels::dspark_rmsnorm_bf16(d_h_.as<__nv_bfloat16>(), d_delta_.as<__nv_bfloat16>(),
                                      dl.post_norm.as<__nv_bfloat16>(), d_normed_.as<__nv_bfloat16>(),
-                                     B, hidden_, eps_, stream_);
+                                     B, hidden_, eps_, stream_,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_.data() : nullptr,
+                                     (use_fp8_ && hidden_ == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                                     B);
         if (use_fp8_) {
-            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.gate_up_fp8, d_gate_up_.data(), B, 2 * local_inter_, hidden_);
+            gemm_fp8(d_normed_.as<__nv_bfloat16>(), dl.gate_up_fp8, d_gate_up_.data(), B, 2 * local_inter_, hidden_,
+                     DType::BF16, /*pre_quantized=*/(hidden_ == 8192));
         } else {
             gemm_bf16(d_normed_.as<__nv_bfloat16>(), dl.gate_up_proj.as<__nv_bfloat16>(),
                       d_gate_up_.data(), B, 2 * local_inter_, hidden_);
@@ -1066,16 +1109,21 @@ int ErgoDSpark::extend_tree_chain2(
     __nv_bfloat16* h_tail = d_h_.as<__nv_bfloat16>() + static_cast<size_t>(BLOCK_SIZE) * hidden_;
     const __nv_bfloat16* delta_tail = d_delta_.as<__nv_bfloat16>() + static_cast<size_t>(BLOCK_SIZE) * hidden_;
     constexpr int B_TAIL = B - BLOCK_SIZE;
+    const bool lm_fp8 = (use_fp8_ && target_lm_head_fp8 && !target_lm_head_fp8->empty());
     kernels::dspark_rmsnorm_bf16(h_tail, delta_tail,
                                  final_norm_.as<__nv_bfloat16>(), d_normed_.as<__nv_bfloat16>(),
-                                 B_TAIL, hidden_, eps_, stream_);
+                                 B_TAIL, hidden_, eps_, stream_,
+                                 (lm_fp8 && hidden_ == 8192) ? d_fp8_a_.data() : nullptr,
+                                 (lm_fp8 && hidden_ == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                                 16);
     if (use_conf) {
         kernels::dspark_conf_base(d_normed_.as<__nv_bfloat16>(), conf_weight_.as<__nv_bfloat16>(),
                                   d_base_conf_.as<float>(), B_TAIL, hidden_, conf_bias_, stream_);
     }
-    if (use_fp8_ && target_lm_head_fp8 && !target_lm_head_fp8->empty()) {
+    if (lm_fp8) {
         gemm_fp8(d_normed_.as<__nv_bfloat16>(), *target_lm_head_fp8,
-                 d_logits_.data(), B_TAIL, vocab_count, hidden_, DType::FP32);
+                 d_logits_.data(), B_TAIL, vocab_count, hidden_, DType::FP32,
+                 /*pre_quantized=*/(hidden_ == 8192));
     } else {
         gemm_bf16(d_normed_.as<__nv_bfloat16>(), target_lm_head,
                   d_logits_.data(), B_TAIL, vocab_count, hidden_, DType::FP32);
@@ -1121,17 +1169,18 @@ int ErgoDSpark::extend_tree_chain2(
         }
         if (use_conf) {
             const float sp_p = d_conf_out_.host_as<float>()[t_idx];
-            if (sp_p < 0.46f && t_idx > 0) break;
+            if (sp_p < 0.44f && t_idx > 0) break;
             const int u = tree.num_nodes++;
             const int p = tree.last_spine_node;
             tree.tokens[u] = next_tok;
             tree.parents[u] = p;
             tree.depths[u] = tree.depths[p] + 1;
             tree.attn_masks[u] = tree.attn_masks[p] | (1u << u);
+            if (p != u - 1) tree.has_branches = true;
             tree.last_spine_node = u;
             ++added;
             cum_p *= sp_p;
-            if (sp_p < 0.46f || cum_p < conf_threshold_) break;
+            if (sp_p < 0.44f || cum_p < conf_threshold_) break;
         } else {
             const int u = tree.num_nodes++;
             const int p = tree.last_spine_node;
@@ -1139,6 +1188,7 @@ int ErgoDSpark::extend_tree_chain2(
             tree.parents[u] = p;
             tree.depths[u] = tree.depths[p] + 1;
             tree.attn_masks[u] = tree.attn_masks[p] | (1u << u);
+            if (p != u - 1) tree.has_branches = true;
             tree.last_spine_node = u;
             ++added;
         }

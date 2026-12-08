@@ -138,7 +138,12 @@ private:
                    cudaStream_t st = nullptr, DeviceBuffer* ws = nullptr);
     void gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
                   int M, int N, int K, DType c_dtype = DType::BF16,
-                  bool on_shared_stream = false, cudaStream_t custom_sh_stream = nullptr);
+                  bool on_shared_stream = false, cudaStream_t custom_sh_stream = nullptr,
+                  bool apply_relu2 = false, bool pre_quantized = false,
+                  bool out_quant_fp8 = false);
+    // Direct pre-quantized FP8 x FP8 -> BF16 cuBLASLt GEMM (0-workspace L2-hot, supports ldc striding for N-sliced EXL3-FP8!)
+    void gemm_fp8_raw_bf16(const void* A_fp8, const void* B_fp8, __nv_bfloat16* C_bf16,
+                           int M_pad, int N, int K, int ldc = 0);
 
     RuntimeConfig rt_;
     ModelConfig cfg_;
@@ -196,9 +201,11 @@ private:
     std::vector<int32_t> cached_tokens_;  // Exact token IDs currently materialized in KV & DSpark cache
 
     // Protected Conversation KV Snapshot (prevents short background title/side requests from wiping 20K+ chat cache!)
-    static constexpr int MAX_SPEC_VERIFY = 32;
-    static constexpr int MAX_PLD_PROPOSAL = 16;         // Standard Direct PLD stays inside fast M_pad=16!
-    static constexpr int MAX_PLD_STREAK_PROPOSAL = 32;  // After a 100% 16/16 full-block hit, utilize 100% of M_pad=32 (32 tokens/pass)!
+    static constexpr int MAX_SPEC_VERIFY = 64;
+    static constexpr int MAX_PLD_PROPOSAL = 16;          // Standard Direct PLD stays inside fast M_pad=16!
+    static constexpr int MAX_PLD_STREAK_PROPOSAL = 32;   // Tier 1 streak (after 16/16 full hit -> 32 tokens/pass!)
+    static constexpr int MAX_PLD_STREAK2_PROPOSAL = 48;  // Tier 2 streak (after 32/32 full hit -> 48 tokens/pass!)
+    static constexpr int MAX_PLD_STREAK3_PROPOSAL = 64;  // Tier 3 streak (after 48/48 full hit -> 64 tokens/pass, ~200 tok/s!)
     static constexpr size_t SNAPSHOT_MIN_TOKENS = 1024;
     static constexpr size_t SNAPSHOT_MAX_TOKENS = 131072;
     std::vector<int32_t> saved_tokens_;
@@ -210,12 +217,14 @@ private:
     int adaptive_max_draft_ = ErgoDSpark::BLOCK_SIZE;
     int pld_cooldown_ = 0;
     bool pld_streak_ = false;
+    int pld_streak_level_ = 0;
     int last_pld_mismatch_pos_ = -1;
     int tokens_since_pld_hit_ = 9999;
     bool use_decode_splitk_ = true;
     int decode_up_splitk_max_t_ = 32;
     int decode_down_splitk_max_t_ = 0;
     bool use_gpu_prefill_moe_ = true;
+    bool use_exl3_prefill_fp8_ = true;
     int max_tree_nodes_ = 16;
     bool chain2_enabled_ = true;
     float chain2_ema_extra_ = 3.0f;
@@ -227,15 +236,17 @@ private:
         int M, N, K;
         bool trans_b;
         DType c_dtype;
+        int ldc = 0;
         bool operator==(const GemmKey& o) const {
-            return M == o.M && N == o.N && K == o.K && trans_b == o.trans_b && c_dtype == o.c_dtype;
+            return M == o.M && N == o.N && K == o.K && trans_b == o.trans_b &&
+                   c_dtype == o.c_dtype && ldc == o.ldc;
         }
     };
     struct GemmKeyHash {
         size_t operator()(const GemmKey& k) const {
             size_t h = static_cast<size_t>(k.M) * 1000003ull ^ (static_cast<size_t>(k.N) << 11) ^
                        (static_cast<size_t>(k.K) << 23) ^ (static_cast<size_t>(k.trans_b) << 1) ^
-                       static_cast<size_t>(k.c_dtype);
+                       static_cast<size_t>(k.c_dtype) ^ (static_cast<size_t>(k.ldc) << 33);
             return h;
         }
     };
@@ -257,6 +268,13 @@ private:
     DeviceBuffer d_fp8_a_sh_;
     DeviceBuffer d_fp8_a_scale_sh_;
     DeviceBuffer d_fp8_c_f32_sh_;
+    // L2-resident EXL3-FP8 prefill scratch (16 MiB W_fp8 + 16 MiB C_bf16 + 2 MiB mid_fp8 -> fits in 24 MiB GB10 L2!)
+    static constexpr int EXL3_FP8_SUB_M = 1024;
+    DeviceBuffer d_exl3_w_fp8_;
+    DeviceBuffer d_exl3_c_bf16_;
+    DeviceBuffer d_exl3_in_scales_;
+    DeviceBuffer d_exl3_mid_fp8_;
+    DeviceBuffer d_exl3_mid_scales_;
 
     // Reusable activation buffers sized for max_chunk = rt_.prefill_chunk_size
     DeviceBuffer d_token_ids_;

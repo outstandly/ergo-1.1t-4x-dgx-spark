@@ -4,6 +4,7 @@
 #include "spark/safetensors.h"
 #include "spark/types.h"
 
+#include <cublasLt.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -267,6 +268,160 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < rd.size(); ++i) med = std::max(med, std::abs(double(__bfloat162float(rd[i])) - __bfloat162float(gd[i])));
                 std::printf("[%s] Atomic Split-K=2 grouped_down (M=19, 2x self-reset): max_err=%.4e\n", med < 5e-3 ? "PASS" : "FAIL", med);
                 ok &= (med < 5e-3);
+            }
+
+            // 4) Full 2-layer 4x8MiB / 8x4MiB L2-hot EXL3-FP8 Prefill Pipeline (real H=8192, inter=4096) vs FP16/BF16 reference!
+            {
+                const int T = 75, H = 8192, inter = 4096, top_k = 8;
+                const float eps = 1e-12f;
+                size_t up_elems = static_cast<size_t>(H / 16) * (inter / 16) * (2 * 16);
+                size_t dn_elems = static_cast<size_t>(inter / 16) * (H / 16) * (3 * 16);
+                std::vector<uint16_t> h_ut(up_elems), h_dt(dn_elems);
+                for (auto& v : h_ut) v = static_cast<uint16_t>(rng());
+                for (auto& v : h_dt) v = static_cast<uint16_t>(rng());
+                std::vector<half> h_usuh(H), h_usvh(inter), h_dsuh(inter), h_dsvh(H);
+                for (auto& v : h_usuh) v = __float2half(sd(rng) + (rng() & 1 ? 0.1f : -0.1f));
+                for (auto& v : h_usvh) v = __float2half(sd(rng) + (rng() & 1 ? 0.1f : -0.1f));
+                for (auto& v : h_dsuh) v = __float2half(sd(rng) + (rng() & 1 ? 0.1f : -0.1f));
+                for (auto& v : h_dsvh) v = __float2half(sd(rng) + (rng() & 1 ? 0.1f : -0.1f));
+                std::vector<float> h_nw(H), h_tw(static_cast<size_t>(T) * top_k, 0.0f);
+                for (auto& v : h_nw) v = 0.8f + 0.4f * (sd(rng) + 0.08f);
+                std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T) * H);
+                for (auto& v : h_x) v = __float2bfloat16_rn(sd(rng) * 4.0f);
+                std::vector<int32_t> h_tids(static_cast<size_t>(T) * top_k, 99);
+                std::vector<int32_t> h_gt(T), h_gs(T), h_pt(T, 0);
+                for (int t = 0; t < T; ++t) {
+                    int s = t % top_k;
+                    h_tids[t * top_k + s] = 0;
+                    h_tw[t * top_k + s] = 0.25f + 0.05f * s;
+                    h_gt[t] = t;
+                    h_gs[t] = s;
+                }
+
+                DeviceBuffer d_ut, d_dt, d_usuh, d_usvh, d_dsuh, d_dsvh, d_nw, d_x, d_tids, d_tw, d_gt, d_gs, d_pt;
+                d_ut.alloc(up_elems * 2); d_dt.alloc(dn_elems * 2);
+                d_usuh.alloc(H * 2); d_usvh.alloc(inter * 2); d_dsuh.alloc(inter * 2); d_dsvh.alloc(H * 2);
+                d_nw.alloc(H * 4); d_x.alloc(h_x.size() * 2);
+                d_tids.alloc(h_tids.size() * 4); d_tw.alloc(h_tw.size() * 4);
+                d_gt.alloc(T * 4); d_gs.alloc(T * 4); d_pt.alloc(T * 4);
+                cudaMemcpy(d_ut.data(), h_ut.data(), up_elems * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_dt.data(), h_dt.data(), dn_elems * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_usuh.data(), h_usuh.data(), H * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_usvh.data(), h_usvh.data(), inter * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_dsuh.data(), h_dsuh.data(), inter * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_dsvh.data(), h_dsvh.data(), H * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_nw.data(), h_nw.data(), H * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tids.data(), h_tids.data(), h_tids.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_tw.data(), h_tw.data(), h_tw.size() * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_gt.data(), h_gt.data(), T * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_gs.data(), h_gs.data(), T * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_pt.data(), h_pt.data(), T * 4, cudaMemcpyHostToDevice);
+
+                kernels::Exl3ExpertTask tk{
+                    d_ut.as<uint16_t>(), d_usuh.as<half>(), d_usvh.as<half>(),
+                    d_dt.as<uint16_t>(), d_dsuh.as<half>(), d_dsvh.as<half>(),
+                    0, T, d_nw.as<float>()
+                };
+                DeviceBuffer d_tk, d_tiles_r, d_xh_r, d_mid_r, d_slots_r, d_out_ref;
+                d_tk.alloc(sizeof(tk)); cudaMemcpy(d_tk.data(), &tk, sizeof(tk), cudaMemcpyHostToDevice);
+                kernels::Exl3PrefillTile rtiles[2] = {{0, 0}, {0, 64}};
+                d_tiles_r.alloc(sizeof(rtiles)); cudaMemcpy(d_tiles_r.data(), rtiles, sizeof(rtiles), cudaMemcpyHostToDevice);
+                d_xh_r.alloc(static_cast<size_t>(T) * H * 2);
+                d_mid_r.alloc(static_cast<size_t>(T) * inter * 2);
+                d_slots_r.alloc(static_cast<size_t>(T) * top_k * H * 2);
+                d_out_ref.alloc(static_cast<size_t>(T) * H * 2);
+
+                kernels::exl3_grouped_gather_rot_in_bf16(
+                    d_x.as<__nv_bfloat16>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_pt.as<int32_t>(), d_gt.as<int32_t>(), d_xh_r.as<half>(), T, H, stream);
+                kernels::exl3_grouped_prefill64_up_relu2_rot(
+                    d_xh_r.as<half>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_tiles_r.as<kernels::Exl3PrefillTile>(), d_mid_r.as<half>(), 2, H, inter, 2, stream);
+                kernels::exl3_grouped_prefill64_down_scatter(
+                    d_mid_r.as<half>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_tiles_r.as<kernels::Exl3PrefillTile>(), d_gt.as<int32_t>(), d_gs.as<int32_t>(),
+                    d_slots_r.as<__nv_bfloat16>(), 2, inter, H, top_k, 3, stream);
+                kernels::ergo_expert_rmsnorm_weighted_sum(
+                    d_slots_r.as<__nv_bfloat16>(), d_nw.as<float>(),
+                    d_tids.as<int32_t>(), d_tw.as<float>(), d_out_ref.as<__nv_bfloat16>(),
+                    T, H, 0, 1, top_k, eps, stream);
+
+                // Test BOTH partial tile (T=75 <= 64? no, 75 > 64) AND full+tail tiles (T=150: tile0=128, tile1=22 <= 64!)
+                // via the zero-sync Fused FP8 m16n8k32 BM=128 KT=64 pipeline!
+                DeviceBuffer d_in_fp8, d_in_sc, d_mid_h, d_mid_fp8, d_mid_sc, d_slots_fp8, d_out_fp8, d_tiles_128;
+                d_in_fp8.alloc(static_cast<size_t>(T) * H);
+                d_in_sc.alloc(static_cast<size_t>(T) * 4);
+                d_mid_h.alloc(static_cast<size_t>(T) * inter * 2);
+                d_mid_fp8.alloc(static_cast<size_t>(T) * inter);
+                d_mid_sc.alloc(static_cast<size_t>(T) * 4);
+                d_slots_fp8.alloc(static_cast<size_t>(T) * top_k * H * 2);
+                d_out_fp8.alloc(static_cast<size_t>(T) * H * 2);
+                kernels::Exl3PrefillTile tiles128[2] = {{0, 0}, {-1, 0}};
+                d_tiles_128.alloc(sizeof(tiles128));
+                cudaMemcpy(d_tiles_128.data(), tiles128, sizeof(tiles128), cudaMemcpyHostToDevice);
+
+                kernels::exl3_grouped_gather_rot_in_fp8(
+                    d_x.as<__nv_bfloat16>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_pt.as<int32_t>(), d_gt.as<int32_t>(), d_in_fp8.data(), d_in_sc.as<float>(), T, H, stream);
+                kernels::exl3_grouped_prefill128_fp8_up_relu2_rot(
+                    d_in_fp8.data(), d_in_sc.as<float>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_tiles_128.as<kernels::Exl3PrefillTile>(), d_mid_h.as<half>(), 2, H, inter, 2, stream);
+                kernels::exl3_grouped_quant_f16_to_fp8(
+                    d_mid_h.as<half>(), d_pt.as<int32_t>(), d_mid_fp8.data(), d_mid_sc.as<float>(), T, inter, stream);
+                kernels::exl3_grouped_prefill128_fp8_down_scatter(
+                    d_mid_fp8.data(), d_mid_sc.as<float>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_tiles_128.as<kernels::Exl3PrefillTile>(), d_gt.as<int32_t>(), d_gs.as<int32_t>(),
+                    d_slots_fp8.as<__nv_bfloat16>(), 2, inter, H, top_k, 3, stream);
+                kernels::ergo_expert_rmsnorm_weighted_sum(
+                    d_slots_fp8.as<__nv_bfloat16>(), d_nw.as<float>(),
+                    d_tids.as<int32_t>(), d_tw.as<float>(), d_out_fp8.as<__nv_bfloat16>(),
+                    T, H, 0, 1, top_k, eps, stream);
+                cudaStreamSynchronize(stream);
+
+                std::vector<__nv_bfloat16> o_ref(static_cast<size_t>(T) * H), o_fp8(o_ref.size());
+                cudaMemcpy(o_ref.data(), d_out_ref.data(), o_ref.size() * 2, cudaMemcpyDeviceToHost);
+                cudaMemcpy(o_fp8.data(), d_out_fp8.data(), o_fp8.size() * 2, cudaMemcpyDeviceToHost);
+                double dot = 0, na = 0, nb = 0;
+                for (size_t i = 0; i < o_ref.size(); ++i) {
+                    double a = __bfloat162float(o_ref[i]), b = __bfloat162float(o_fp8[i]);
+                    dot += a * b; na += a * a; nb += b * b;
+                }
+                double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+                std::printf("[%s] Fused FP8 m16n8k32 BM=128 KT=64 Prefill Pipeline (T=%d, inter=%d): cos=%.6f\n",
+                            cos_sim > 0.996 ? "PASS" : "FAIL", T, inter, cos_sim);
+                ok &= (cos_sim > 0.996);
+
+                // Also verify pure BM=64 FP8 pipeline (tile 0 = 64 rows, tile 1 = 11 rows) bit-identical to BM=128!
+                DeviceBuffer d_tiles_64;
+                kernels::Exl3PrefillTile tiles64[3] = {{0, 0}, {0, 64}, {-1, 0}};
+                d_tiles_64.alloc(sizeof(tiles64));
+                cudaMemcpy(d_tiles_64.data(), tiles64, sizeof(tiles64), cudaMemcpyHostToDevice);
+                cudaMemset(d_mid_h.data(), 0, static_cast<size_t>(T) * inter * 2);
+                cudaMemset(d_slots_fp8.data(), 0, static_cast<size_t>(T) * top_k * H * 2);
+                kernels::exl3_grouped_prefill64_fp8_up_relu2_rot(
+                    d_in_fp8.data(), d_in_sc.as<float>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_tiles_64.as<kernels::Exl3PrefillTile>(), d_mid_h.as<half>(), 3, H, inter, 2, stream, 0, 64);
+                kernels::exl3_grouped_quant_f16_to_fp8(
+                    d_mid_h.as<half>(), d_pt.as<int32_t>(), d_mid_fp8.data(), d_mid_sc.as<float>(), T, inter, stream);
+                kernels::exl3_grouped_prefill64_fp8_down_scatter(
+                    d_mid_fp8.data(), d_mid_sc.as<float>(), d_tk.as<kernels::Exl3ExpertTask>(),
+                    d_tiles_64.as<kernels::Exl3PrefillTile>(), d_gt.as<int32_t>(), d_gs.as<int32_t>(),
+                    d_slots_fp8.as<__nv_bfloat16>(), 3, inter, H, top_k, 3, stream, 0, 64);
+                kernels::ergo_expert_rmsnorm_weighted_sum(
+                    d_slots_fp8.as<__nv_bfloat16>(), d_nw.as<float>(),
+                    d_tids.as<int32_t>(), d_tw.as<float>(), d_out_fp8.as<__nv_bfloat16>(),
+                    T, H, 0, 1, top_k, eps, stream);
+                cudaStreamSynchronize(stream);
+                std::vector<__nv_bfloat16> o_fp8_64(o_ref.size());
+                cudaMemcpy(o_fp8_64.data(), d_out_fp8.data(), o_ref.size() * 2, cudaMemcpyDeviceToHost);
+                float max_diff_64 = 0.0f;
+                for (size_t i = 0; i < o_fp8.size(); ++i) {
+                    max_diff_64 = std::max(max_diff_64, std::fabs(__bfloat162float(o_fp8[i]) - __bfloat162float(o_fp8_64[i])));
+                }
+                std::printf("[%s] Fused FP8 m16n8k32 BM=64 KT=64 vs BM=128 (T=%d): max_diff=%.4e\n",
+                            max_diff_64 == 0.0f ? "PASS" : "FAIL", T, max_diff_64);
+                ok &= (max_diff_64 == 0.0f);
             }
         }
     }

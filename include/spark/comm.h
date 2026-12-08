@@ -39,6 +39,9 @@ public:
 
     // Host barrier across all ranks.
     virtual void barrier() = 0;
+
+    // Optional toggle for sub-chunk RDMA pipelining (disabled on background comm_shared_ to avoid preempting EXL3).
+    virtual void set_pipelined(bool /*enable*/) {}
 };
 
 // Single-GPU no-op communicator (zero overhead)

@@ -19,22 +19,23 @@ public:
     static constexpr int NUM_TAPS = 5;
     static constexpr int BLOCK_SIZE = 8;
     static constexpr int MAX_CHAIN_SIZE = 16;
-    static constexpr int MAX_TREE_NODES = 32;
+    static constexpr int MAX_TREE_NODES = 64;
     static constexpr int MAX_TREE_BEAMS = 4;
     static constexpr int MASK_TOKEN_ID = 4;
     static constexpr int MARKOV_RANK = 256;
     static constexpr int TAP_LAYERS[NUM_TAPS] = {1, 16, 31, 46, 61};
 
     struct DraftTree {
-        int num_nodes = 0;                 // 1 <= num_nodes <= max_tree_nodes
+        int num_nodes = 0;                 // 1 <= num_nodes <= MAX_TREE_NODES (<=32 when has_branches)
         int32_t tokens[MAX_TREE_NODES];    // tokens[0] = anchor_token
         int32_t parents[MAX_TREE_NODES];   // parents[0] = -1, 0 <= parents[u] < u
         int32_t depths[MAX_TREE_NODES];    // depths[0] = 0, depths[u] = depths[parents[u]] + 1
-        uint32_t attn_masks[MAX_TREE_NODES]; // bit v == 1 iff v is ancestor-or-self of u
+        uint32_t attn_masks[MAX_TREE_NODES]; // bit v == 1 iff v is ancestor-or-self of u (used when has_branches && num_nodes<=32)
         bool has_branches = false;
         bool spine_survived_8 = false;
         int last_spine_node = 0;
         float last_spine_cp = 1.0f;
+        float last_spine_step_p = 1.0f;
     };
 
     ErgoDSpark() = default;
@@ -122,11 +123,15 @@ private:
     struct PlanKey {
         int M, N, K;
         DType c_dtype;
-        bool operator==(const PlanKey& o) const { return M == o.M && N == o.N && K == o.K && c_dtype == o.c_dtype; }
+        bool is_fp8 = false;
+        bool operator==(const PlanKey& o) const {
+            return M == o.M && N == o.N && K == o.K && c_dtype == o.c_dtype && is_fp8 == o.is_fp8;
+        }
     };
     struct PlanHash {
         size_t operator()(const PlanKey& k) const {
-            return (size_t)k.M * 1000003ull ^ ((size_t)k.N << 11) ^ ((size_t)k.K << 23) ^ (size_t)k.c_dtype;
+            return (size_t)k.M * 1000003ull ^ ((size_t)k.N << 11) ^ ((size_t)k.K << 23) ^
+                   ((size_t)k.c_dtype << 1) ^ (size_t)k.is_fp8;
         }
     };
     struct GemmPlan {
@@ -139,7 +144,7 @@ private:
     void gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, void* C,
                    int M, int N, int K, DType c_dtype = DType::BF16);
     void gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
-                  int M, int N, int K, DType c_dtype = DType::BF16);
+                  int M, int N, int K, DType c_dtype = DType::BF16, bool pre_quantized = false);
 
     bool loaded_ = false;
     bool use_fp8_ = true;
@@ -231,10 +236,12 @@ void dspark_slice_cols_bf16(const __nv_bfloat16* src, __nv_bfloat16* dst,
                             int num_tokens, int total_cols, int col_start, int col_count,
                             cudaStream_t stream);
 
-// BF16 RMSNorm (optional residual add: if delta != nullptr, h += delta in-place first!)
+// BF16 RMSNorm (optional residual add: if delta != nullptr, h += delta in-place first!; optional fused FP8 quant!)
 void dspark_rmsnorm_bf16(__nv_bfloat16* h, const __nv_bfloat16* delta,
                          const __nv_bfloat16* weight_bf16, __nv_bfloat16* out,
-                         int rows, int hidden, float eps, cudaStream_t stream);
+                         int rows, int hidden, float eps, cudaStream_t stream,
+                         void* out_fp8 = nullptr, float* out_fp8_scale = nullptr,
+                         int fp8_padded_rows = 0);
 
 // F32 -> BF16 cast
 void dspark_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t count, cudaStream_t stream);

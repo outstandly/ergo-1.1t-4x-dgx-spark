@@ -10,6 +10,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace spark {
@@ -171,7 +172,9 @@ void ErgoModel::gemm_bf16(const __nv_bfloat16* A, const __nv_bfloat16* B, void* 
 }
 
 void ErgoModel::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
-                         int M, int N, int K, DType c_dtype, bool on_shared_stream, cudaStream_t custom_sh_stream) {
+                         int M, int N, int K, DType c_dtype, bool on_shared_stream,
+                         cudaStream_t custom_sh_stream, bool apply_relu2, bool pre_quantized,
+                         bool out_quant_fp8) {
     cudaStream_t exec_stream = on_shared_stream ? (custom_sh_stream ? custom_sh_stream : stream_shared_) : stream_;
     cublasLtHandle_t exec_lt = on_shared_stream ? lt_handle_shared_ : lt_handle_;
     DeviceBuffer& exec_ws = on_shared_stream ? lt_workspace_shared_ : lt_workspace_;
@@ -181,10 +184,14 @@ void ErgoModel::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
     DeviceBuffer& fp8_c = on_shared_stream ? d_fp8_c_f32_sh_ : d_fp8_c_f32_;
 
     const int M_pad = (M <= 16) ? 16 : ((M + 15) & ~15);
-    kernels::ergo_quant_bf16_to_fp8_per_row(
-        A, fp8_a.data(), fp8_scale.as<float>(), M, M_pad, K, exec_stream);
+    if (!pre_quantized) {
+        kernels::ergo_quant_bf16_to_fp8_per_row(
+            A, fp8_a.data(), fp8_scale.as<float>(), M, M_pad, K, exec_stream);
+    }
 
-    GemmKey key{M_pad, N, K, true, DType::FP8_E4M3};
+    const bool out_bf16 = (c_dtype == DType::BF16);
+    // Distinguish FP8->BF16 (trans_b=false) vs FP8->FP32 (trans_b=true) inside GemmKey without colliding with gemm_bf16!
+    GemmKey key{M_pad, N, K, !out_bf16, DType::FP8_E4M3};
     auto it = cache.find(key);
     if (it == cache.end()) {
         GemmPlan plan;
@@ -200,7 +207,8 @@ void ErgoModel::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
 
         SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_8F_E4M3, K, N, K));
         SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_8F_E4M3, K, M_pad, K));
-        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_32F, N, M_pad, N));
+        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(
+            &plan.c_desc, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, N, M_pad, N));
 
         cublasLtMatmulPreference_t pref = nullptr;
         SPARK_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
@@ -258,9 +266,95 @@ void ErgoModel::gemm_fp8(const __nv_bfloat16* A, const FP8Weight& W, void* C,
         fp8_c.data(), p.c_desc,
         &p.algo, exec_ws.data(), exec_ws.bytes(), exec_stream));
 
-    kernels::ergo_dequant_f32_rowcol(
-        fp8_c.as<float>(), fp8_scale.as<float>(), W.scale.as<float>(),
-        C, M, N, c_dtype, exec_stream);
+    if (out_bf16 && out_quant_fp8 && apply_relu2) {
+        kernels::ergo_dequant_bf16_relu2_quant_fp8(
+            fp8_c.as<__nv_bfloat16>(), fp8_scale.as<float>(), W.scale.as<float>(),
+            fp8_a.data(), fp8_scale.as<float>(), M, M_pad, N, exec_stream);
+    } else if (out_bf16) {
+        kernels::ergo_dequant_bf16_rowcol(
+            fp8_c.as<__nv_bfloat16>(), fp8_scale.as<float>(), W.scale.as<float>(),
+            static_cast<__nv_bfloat16*>(C), M, N, apply_relu2, exec_stream);
+    } else {
+        kernels::ergo_dequant_f32_rowcol(
+            fp8_c.as<float>(), fp8_scale.as<float>(), W.scale.as<float>(),
+            C, M, N, c_dtype, exec_stream);
+    }
+}
+
+void ErgoModel::gemm_fp8_raw_bf16(const void* A_fp8, const void* B_fp8, __nv_bfloat16* C_bf16,
+                                  int M_pad, int N, int K, int ldc) {
+    const int eff_ldc = (ldc > 0) ? ldc : N;
+    GemmKey key{M_pad, N, K, /*out_fp32=*/false, DType::FP8_E4M3, eff_ldc};
+    auto it = gemm_cache_.find(key);
+    if (it == gemm_cache_.end()) {
+        GemmPlan plan;
+        SPARK_CUBLAS_CHECK(cublasLtMatmulDescCreate(&plan.desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t op_b = CUBLAS_OP_T, op_a = CUBLAS_OP_N;
+        SPARK_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_b, sizeof(op_b)));
+        SPARK_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(plan.desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_a, sizeof(op_a)));
+        const float* one_ptr = d_one_.as<float>();
+        SPARK_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+            plan.desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &one_ptr, sizeof(one_ptr)));
+        SPARK_CUBLAS_CHECK(cublasLtMatmulDescSetAttribute(
+            plan.desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &one_ptr, sizeof(one_ptr)));
+
+        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.b_desc, CUDA_R_8F_E4M3, K, N, K));
+        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.a_desc, CUDA_R_8F_E4M3, K, M_pad, K));
+        SPARK_CUBLAS_CHECK(cublasLtMatrixLayoutCreate(&plan.c_desc, CUDA_R_16BF, N, M_pad, eff_ldc));
+
+        // 0-workspace prevents Split-K workspace allocation from evicting our 4-8 MiB L2-hot W_fp8 slice (-616 ms on GB10!)
+        cublasLtMatmulPreference_t pref = nullptr;
+        SPARK_CUBLAS_CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        size_t ws_bytes = 0;
+        SPARK_CUBLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+            pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes)));
+
+        cublasLtMatmulHeuristicResult_t heurs[12];
+        int returned = 0;
+        SPARK_CUBLAS_CHECK(cublasLtMatmulAlgoGetHeuristic(
+            lt_handle_, plan.desc, plan.b_desc, plan.a_desc, plan.c_desc, plan.c_desc,
+            pref, 12, heurs, &returned));
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (returned == 0) {
+            throw std::runtime_error("cuBLASLt found no valid raw FP8->BF16 algorithm");
+        }
+        plan.algo = heurs[0].algo;
+        if (returned > 1) {
+            const float a1 = 1.0f, b0 = 0.0f;
+            double best_ms = 1e18;
+            cudaEvent_t ev0, ev1;
+            cudaEventCreate(&ev0); cudaEventCreate(&ev1);
+            for (int hi = 0; hi < returned; ++hi) {
+                if (cublasLtMatmul(lt_handle_, plan.desc, &a1, B_fp8, plan.b_desc,
+                                   A_fp8, plan.a_desc, &b0, C_bf16, plan.c_desc, C_bf16, plan.c_desc,
+                                   &heurs[hi].algo, nullptr, 0, stream_) != CUBLAS_STATUS_SUCCESS)
+                    continue;
+                cudaEventRecord(ev0, stream_);
+                for (int r = 0; r < 3; ++r)
+                    cublasLtMatmul(lt_handle_, plan.desc, &a1, B_fp8, plan.b_desc,
+                                   A_fp8, plan.a_desc, &b0, C_bf16, plan.c_desc, C_bf16, plan.c_desc,
+                                   &heurs[hi].algo, nullptr, 0, stream_);
+                cudaEventRecord(ev1, stream_);
+                cudaEventSynchronize(ev1);
+                float ms = 1e9f;
+                cudaEventElapsedTime(&ms, ev0, ev1);
+                if (ms < best_ms) { best_ms = ms; plan.algo = heurs[hi].algo; }
+            }
+            cudaEventDestroy(ev0); cudaEventDestroy(ev1);
+        }
+        it = gemm_cache_.emplace(key, plan).first;
+    }
+
+    const auto& p = it->second;
+    const float alpha = 1.0f, beta = 0.0f;
+    SPARK_CUBLAS_CHECK(cublasLtMatmul(
+        lt_handle_, p.desc, &alpha,
+        B_fp8, p.b_desc,
+        A_fp8, p.a_desc,
+        &beta,
+        C_bf16, p.c_desc,
+        C_bf16, p.c_desc,
+        &p.algo, nullptr, 0, stream_));
 }
 
 void ErgoModel::load(const RuntimeConfig& rt, const ModelConfig& cfg, CommBackend& comm) {
@@ -322,6 +416,11 @@ void ErgoModel::load(const RuntimeConfig& rt, const ModelConfig& cfg, CommBacken
         use_gpu_prefill_moe_ = (std::atoi(env_gpm) != 0);
     } else {
         use_gpu_prefill_moe_ = true;
+    }
+    if (const char* env_epf = std::getenv("SPARK_EXL3_PREFILL_FP8")) {
+        use_exl3_prefill_fp8_ = (std::atoi(env_epf) != 0);
+    } else {
+        use_exl3_prefill_fp8_ = true;
     }
     if (const char* env_c2 = std::getenv("SPARK_DSPARK_CHAIN2")) {
         chain2_enabled_ = (std::atoi(env_c2) != 0);
@@ -525,7 +624,8 @@ void ErgoModel::load(const RuntimeConfig& rt, const ModelConfig& cfg, CommBacken
                 base_tasks[le] = {
                     up.trellis.as<uint16_t>(), up.suh.as<half>(), up.svh.as<half>(),
                     dn.trellis.as<uint16_t>(), dn.suh.as<half>(), dn.svh.as<half>(),
-                    0, 0
+                    0, 0,
+                    lw.local_expert_output_norm.as<float>() + static_cast<size_t>(le) * cfg_.hidden_size
                 };
             }
             lw.d_base_tasks.alloc(base_tasks.size() * sizeof(kernels::Exl3ExpertTask));
@@ -595,23 +695,29 @@ void ErgoModel::load(const RuntimeConfig& rt, const ModelConfig& cfg, CommBacken
     d_exl3_scratch_.alloc(4ull * 256ull * H * sizeof(float));
     d_splitk_counters_.alloc(256ull * 64ull * sizeof(uint32_t));
     d_splitk_counters_.zero(stream_);
-    // Multi-token Split-KV FlashDecoding scratch: up to 64 splits * 32 tokens * local_q_heads * 130 floats (~17 MiB!)
-    d_attn_scratch_.alloc(32ull * 64ull * local_q_heads_ * 130ull * sizeof(float));
+    // Multi-token Split-KV FlashDecoding scratch: up to 64 splits * MAX_SPEC_VERIFY(64) tokens * local_q_heads * 130 floats (~34 MiB!)
+    d_attn_scratch_.alloc(static_cast<size_t>(MAX_SPEC_VERIFY) * 64ull * local_q_heads_ * 130ull * sizeof(float));
 
     if (use_fp8_) {
         const int c_pad = std::max(32, (C + 15) & ~15);
         const int max_k_main = std::max(H, local_dense_inter_);
-        const size_t max_c_main = std::max<size_t>(
-            static_cast<size_t>(c_pad) * std::max({H, local_qkv_dim_, local_dense_inter_}),
-            32ull * static_cast<size_t>(vocab_count_));
+        // Main FP8 output buffer stores BF16 (2B) for all hidden/qkv/dense GEMMs and FP32 (4B) only for lm_head (<=32 rows)!
+        const size_t max_c_main_bytes = std::max<size_t>(
+            static_cast<size_t>(c_pad) * std::max({H, local_qkv_dim_, local_dense_inter_}) * sizeof(__nv_bfloat16),
+            static_cast<size_t>(MAX_SPEC_VERIFY) * static_cast<size_t>(vocab_count_) * sizeof(float));
         d_fp8_a_.alloc(static_cast<size_t>(c_pad) * max_k_main);
         d_fp8_a_scale_.alloc(static_cast<size_t>(c_pad) * sizeof(float));
-        d_fp8_c_f32_.alloc(max_c_main * sizeof(float));
+        d_fp8_c_f32_.alloc(max_c_main_bytes);
 
         const int max_k_sh = std::max(H, local_shared_inter_);
         d_fp8_a_sh_.alloc(static_cast<size_t>(c_pad) * max_k_sh);
         d_fp8_a_scale_sh_.alloc(static_cast<size_t>(c_pad) * sizeof(float));
-        d_fp8_c_f32_sh_.alloc(static_cast<size_t>(c_pad) * max_k_sh * sizeof(float));
+        d_fp8_c_f32_sh_.alloc(static_cast<size_t>(c_pad) * max_k_sh * sizeof(__nv_bfloat16));
+    }
+    if (use_exl3_prefill_fp8_) {
+        // Zero-sync fused FP8 m16n8k32 prefill scale vectors (512 KiB total; FP8 activations reuse d_expert_in_rot_!)
+        d_exl3_in_scales_.alloc(static_cast<size_t>(max_grouped_pairs_) * sizeof(float));
+        d_exl3_mid_scales_.alloc(static_cast<size_t>(max_grouped_pairs_) * sizeof(float));
     }
     // Room for up to MAX_SPEC_VERIFY = 32 logit rows during multi-block / PLD-20 speculative verification!
     const int max_verify_rows = MAX_SPEC_VERIFY;
@@ -648,6 +754,8 @@ void ErgoModel::load(const RuntimeConfig& rt, const ModelConfig& cfg, CommBacken
         const size_t sh_chunk_b = std::max<size_t>(64ull * 1024 * 1024, static_cast<size_t>(C_min32) * H * 2);
         comm_shared_ = create_roce_comm(rank, world, rt_.master_ip, rt_.master_port + 1,
                                         rt_.roce_hca, rt_.roce_gid_index, sh_chunk_b);
+        // Disable 8-subchunk pipelining on background comm_shared_ so it fires 3 kernels instead of 24 on high_prio stream_shared_!
+        comm_shared_->set_pipelined(false);
         shared_thread_ = std::thread([this]() {
             const int hidden = cfg_.hidden_size;
             while (true) {
@@ -695,6 +803,7 @@ void ErgoModel::reset_cache() {
     adaptive_max_draft_ = ErgoDSpark::BLOCK_SIZE;
     pld_cooldown_ = 0;
     pld_streak_ = false;
+    pld_streak_level_ = 0;
     last_pld_mismatch_pos_ = -1;
     tokens_since_pld_hit_ = 9999;
     chain2_pause_ = 0;
@@ -707,8 +816,11 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
     const int past_len = kv_.seq_len();
     const float eps = cfg_.rms_norm_eps;
     const bool is_tree = (h_tree_depths != nullptr && h_tree_masks != nullptr);
-    const bool do_prof = (comm_->rank() == 0 && (profile_enabled_ || std::getenv("SPARK_PROFILE") != nullptr));
+    const bool do_prof = (comm_->rank() == 0 &&
+                          (profile_enabled_ || std::getenv("SPARK_PROFILE") != nullptr ||
+                           ::access("/tmp/spark_profile", F_OK) == 0));
     double t_attn_gemm = 0, t_attn_flash = 0, t_attn_roce = 0, t_router = 0, t_exl3 = 0, t_moe_roce = 0, t_norms = 0, t_lm = 0;
+    double tm_gath = 0, tm_up128 = 0, tm_up64 = 0, tm_quant = 0, tm_dn128 = 0, tm_dn64 = 0, tm_rms = 0;
     auto now_ms = [&]() -> double {
         if (!do_prof) return 0.0;
         SPARK_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -758,9 +870,11 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
 
         // --- A. Attention ---
         double tp0 = now_ms();
-        // wqkv: [local_qkv_dim, H]
+        // wqkv: [local_qkv_dim, H] (layers 1..63 are already FP8-quantized inside layer l-1's post-FFN norm!)
+        const int M_fp8_pad = (T <= 16) ? 16 : ((T + 15) & ~15);
         if (use_fp8_) {
-            gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.wqkv_fp8, d_qkv_.data(), T, local_qkv_dim_, H);
+            gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.wqkv_fp8, d_qkv_.data(), T, local_qkv_dim_, H,
+                     DType::BF16, false, nullptr, false, /*pre_quantized=*/(l > 0 && H == 8192));
         } else {
             gemm_bf16(d_normed_.as<__nv_bfloat16>(), lw.wqkv.as<__nv_bfloat16>(),
                       d_qkv_.data(), T, local_qkv_dim_, H, /*trans_b=*/true);
@@ -809,15 +923,19 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
         double tp4 = now_ms();
         t_attn_roce += (tp4 - tp3);
 
-        // Fused vectorized post-attention norm + precomputed spherical residual + pre-FFN norm!
+        // Fused vectorized post-attention norm + precomputed spherical residual + pre-FFN norm + direct FP8 quant!
+        const bool skip_attn_bf16 = (use_fp8_ && !lw.is_moe && H == 8192);
         kernels::ergo_spherical_residual_norm_ab(
             d_branch_ptr, d_residual_.as<float>(),
             lw.post_attention_norm.as<float>(),
             lw.post_attention_alpha.as<float>(), lw.post_attention_beta.as<float>(),
             lw.ffn_norm.as<float>(),
             /*shared=*/nullptr, /*shared_scale=*/nullptr,
-            d_residual_.as<float>(), d_normed_.as<__nv_bfloat16>(),
-            T, H, eps, stream_);
+            d_residual_.as<float>(), skip_attn_bf16 ? nullptr : d_normed_.as<__nv_bfloat16>(),
+            T, H, eps, stream_,
+            (use_fp8_ && H == 8192) ? (lw.is_moe ? d_fp8_a_sh_.data() : d_fp8_a_.data()) : nullptr,
+            (use_fp8_ && H == 8192) ? (lw.is_moe ? d_fp8_a_scale_sh_.as<float>() : d_fp8_a_scale_.as<float>()) : nullptr,
+            M_fp8_pad);
         double tp5 = now_ms();
         t_norms += (tp5 - tp4);
 
@@ -827,18 +945,22 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                                           : nullptr;
 
         if (!lw.is_moe) {
-            // Layer 0 dense MLP (TP-sharded)
+            // Layer 0 dense MLP (TP-sharded; pre-quantized by post-attn norm + fused ReLU^2 inside FP8 BF16 epilogue!)
             if (use_fp8_) {
-                gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.dense_up_fp8, d_dense_hidden_.data(), T, local_dense_inter_, H);
+                gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.dense_up_fp8, d_dense_hidden_.data(),
+                         T, local_dense_inter_, H, DType::BF16, false, nullptr, /*apply_relu2=*/true,
+                         /*pre_quantized=*/(H == 8192), /*out_quant_fp8=*/(local_dense_inter_ <= 8192));
             } else {
                 gemm_bf16(d_normed_.as<__nv_bfloat16>(), lw.dense_up.as<__nv_bfloat16>(),
                           d_dense_hidden_.data(), T, local_dense_inter_, H, /*trans_b=*/true);
+                kernels::ergo_relu2_bf16(d_dense_hidden_.as<__nv_bfloat16>(),
+                                         d_dense_hidden_.as<__nv_bfloat16>(),
+                                         static_cast<int64_t>(T) * local_dense_inter_, stream_);
             }
-            kernels::ergo_relu2_bf16(d_dense_hidden_.as<__nv_bfloat16>(),
-                                     d_dense_hidden_.as<__nv_bfloat16>(),
-                                     static_cast<int64_t>(T) * local_dense_inter_, stream_);
             if (use_fp8_) {
-                gemm_fp8(d_dense_hidden_.as<__nv_bfloat16>(), lw.dense_down_fp8, d_branch_ptr, T, H, local_dense_inter_);
+                gemm_fp8(d_dense_hidden_.as<__nv_bfloat16>(), lw.dense_down_fp8, d_branch_ptr,
+                         T, H, local_dense_inter_, DType::BF16, false, nullptr, false,
+                         /*pre_quantized=*/(local_dense_inter_ <= 8192));
             } else {
                 gemm_bf16(d_dense_hidden_.as<__nv_bfloat16>(), lw.dense_down.as<__nv_bfloat16>(),
                           d_branch_ptr, T, H, local_dense_inter_, /*trans_b=*/true);
@@ -846,23 +968,27 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
             comm_->all_reduce_sum(d_branch_ptr, d_branch_ptr,
                                   static_cast<size_t>(T) * H, DType::BF16, stream_);
 
+            const bool skip_ffn_bf16 = (use_fp8_ && next_attn_norm != nullptr && H == 8192);
             kernels::ergo_spherical_residual_norm_ab(
                 d_branch_ptr, d_residual_.as<float>(),
                 lw.post_ffn_norm.as<float>(),
                 lw.post_ffn_alpha.as<float>(), lw.post_ffn_beta.as<float>(),
                 next_attn_norm,
                 /*shared=*/nullptr, /*shared_scale=*/nullptr,
-                d_residual_.as<float>(), next_attn_norm ? d_normed_.as<__nv_bfloat16>() : nullptr,
-                T, H, eps, stream_);
+                d_residual_.as<float>(), (next_attn_norm && !skip_ffn_bf16) ? d_normed_.as<__nv_bfloat16>() : nullptr,
+                T, H, eps, stream_,
+                (use_fp8_ && next_attn_norm && H == 8192) ? d_fp8_a_.data() : nullptr,
+                (use_fp8_ && next_attn_norm && H == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                M_fp8_pad);
         } else {
-            const bool overlap_shared_roce = (enable_overlap_shared_roce_ && T >= 64 && comm_shared_ != nullptr);
+            const bool overlap_shared_roce = (enable_overlap_shared_roce_ && T > MAX_SPEC_VERIFY && comm_shared_ != nullptr);
             const int top_k = cfg_.num_experts_per_tok;
 
             double tr0 = now_ms(), tr1 = 0.0, tr2 = 0.0;
             if (T <= MAX_SPEC_VERIFY) {
-                // ==================== ZERO-SYNC 100% GPU-DRIVEN DECODE / SPEC-VERIFY PATH (T <= 32) ====================
-                // 1) Tensor Core BF16 Router GEMM (1.8ms across 63 layers vs 12.4ms scalar SIMT!) + 1.5us GPU task builder!
-                const int M_rpad = (T <= 8) ? 8 : ((T <= 16) ? 16 : 32);
+                // ==================== ZERO-SYNC 100% GPU-DRIVEN DECODE / SPEC-VERIFY PATH (T <= 64) ====================
+                // 1) Tensor Core BF16 Router GEMM + 1.5us GPU task builder!
+                const int M_rpad = (T <= 8) ? 8 : ((T <= 16) ? 16 : ((T <= 32) ? 32 : 64));
                 gemm_bf16(d_normed_.as<__nv_bfloat16>(), lw.gate_kernel.as<__nv_bfloat16>(),
                           d_router_logits_.data(), M_rpad, cfg_.num_experts, H,
                           /*trans_b=*/false, DType::FP32);
@@ -889,19 +1015,21 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                 if (use_fp8_) {
                     gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.shared_up_fp8,
                              d_shared_hidden_.data(), T, local_shared_inter_, H, DType::BF16,
-                             /*on_shared_stream=*/true, stream_shared_decode_);
+                             /*on_shared_stream=*/true, stream_shared_decode_, /*apply_relu2=*/true,
+                             /*pre_quantized=*/(H == 8192), /*out_quant_fp8=*/(local_shared_inter_ <= 8192));
                 } else {
                     gemm_bf16(d_normed_.as<__nv_bfloat16>(), lw.shared_up.as<__nv_bfloat16>(),
                               d_shared_hidden_.data(), T, local_shared_inter_, H, /*trans_b=*/false,
                               DType::BF16, stream_shared_decode_, &lt_workspace_shared_);
+                    kernels::ergo_relu2_bf16(d_shared_hidden_.as<__nv_bfloat16>(),
+                                             d_shared_hidden_.as<__nv_bfloat16>(),
+                                             static_cast<int64_t>(T) * local_shared_inter_, stream_shared_decode_);
                 }
-                kernels::ergo_relu2_bf16(d_shared_hidden_.as<__nv_bfloat16>(),
-                                         d_shared_hidden_.as<__nv_bfloat16>(),
-                                         static_cast<int64_t>(T) * local_shared_inter_, stream_shared_decode_);
                 if (use_fp8_) {
                     gemm_fp8(d_shared_hidden_.as<__nv_bfloat16>(), lw.shared_down_fp8,
                              d_shared_ptr, T, H, local_shared_inter_, DType::BF16,
-                             /*on_shared_stream=*/true, stream_shared_decode_);
+                             /*on_shared_stream=*/true, stream_shared_decode_, false,
+                             /*pre_quantized=*/(local_shared_inter_ <= 8192));
                 } else {
                     gemm_bf16(d_shared_hidden_.as<__nv_bfloat16>(), lw.shared_down.as<__nv_bfloat16>(),
                               d_shared_ptr, T, H, local_shared_inter_, /*trans_b=*/false,
@@ -945,19 +1073,25 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                     nullptr, max_pairs, grid_active,
                     use_dn_sk ? d_splitk_counters_.as<uint32_t>() : nullptr);
 
+                double m_rms0 = now_ms();
                 kernels::ergo_expert_rmsnorm_weighted_sum(
                     d_expert_slots_.as<__nv_bfloat16>(),
                     lw.local_expert_output_norm.as<float>(),
                     d_top_ids_.as<int32_t>(), d_top_weights_.as<float>(),
                     d_branch_ptr,
                     T, H, expert_start_, num_local_experts_, top_k, eps, stream_);
+                tm_rms += (now_ms() - m_rms0);
 
                 SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_shared_done_, 0));
                 tr2 = now_ms();
                 t_exl3 += (tr2 - tr1);
             } else if (use_gpu_prefill_moe_ && T * top_k <= max_grouped_pairs_) {
                 // ==================== ZERO-SYNC 100% GPU-DRIVEN PREFILL PATH (T > 32, 0 host syncs across 63 layers!) ====================
-                const int tile_bm = (T >= 1024) ? 64 : 32;
+                // For T >= 2560: Hybrid BM=128 (m_rem >= 65) + BM=64 (m_rem <= 64) Fused Blackwell FP8 m16n8k32!
+                // For 512 <= T < 2560: Pure BM=64 Fused Blackwell FP8 m16n8k32 (3 CTAs/SM, half MMAs/s_a)!
+                const bool run_fp8_mma = (use_exl3_prefill_fp8_ && T >= 512);
+                const bool fp8_use_128 = (run_fp8_mma && T >= 2560);
+                const int tile_bm = run_fp8_mma ? (fp8_use_128 ? 128 : 64) : ((T >= 1024) ? 64 : 32);
                 const int max_pairs = T * top_k;
                 const int world = comm_->world_size();
                 const int max_tiles_bound = std::min(max_prefill_tiles_, (max_pairs / tile_bm) + num_local_experts_ + 8);
@@ -997,18 +1131,21 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                 SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream_shared_, ev_norm_ready_, 0));
                 if (use_fp8_) {
                     gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.shared_up_fp8,
-                             d_shared_hidden_.data(), T, local_shared_inter_, H, DType::BF16, /*on_shared_stream=*/true);
+                             d_shared_hidden_.data(), T, local_shared_inter_, H, DType::BF16,
+                             /*on_shared_stream=*/true, nullptr, /*apply_relu2=*/true,
+                             /*pre_quantized=*/(H == 8192), /*out_quant_fp8=*/(local_shared_inter_ <= 8192));
                 } else {
                     gemm_bf16(d_normed_.as<__nv_bfloat16>(), lw.shared_up.as<__nv_bfloat16>(),
                               d_shared_hidden_.data(), T, local_shared_inter_, H, /*trans_b=*/false,
                               DType::BF16, stream_shared_, &lt_workspace_shared_);
+                    kernels::ergo_relu2_bf16(d_shared_hidden_.as<__nv_bfloat16>(),
+                                             d_shared_hidden_.as<__nv_bfloat16>(),
+                                             static_cast<int64_t>(T) * local_shared_inter_, stream_shared_);
                 }
-                kernels::ergo_relu2_bf16(d_shared_hidden_.as<__nv_bfloat16>(),
-                                         d_shared_hidden_.as<__nv_bfloat16>(),
-                                         static_cast<int64_t>(T) * local_shared_inter_, stream_shared_);
                 if (use_fp8_) {
                     gemm_fp8(d_shared_hidden_.as<__nv_bfloat16>(), lw.shared_down_fp8,
-                             d_shared_ptr, T, H, local_shared_inter_, DType::BF16, /*on_shared_stream=*/true);
+                             d_shared_ptr, T, H, local_shared_inter_, DType::BF16, /*on_shared_stream=*/true,
+                             nullptr, false, /*pre_quantized=*/(local_shared_inter_ <= 8192));
                 } else {
                     gemm_bf16(d_shared_hidden_.as<__nv_bfloat16>(), lw.shared_down.as<__nv_bfloat16>(),
                               d_shared_ptr, T, H, local_shared_inter_, /*trans_b=*/false,
@@ -1026,50 +1163,140 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                     SPARK_CUDA_CHECK(cudaEventRecord(ev_shared_done_, stream_shared_));
                 }
 
-                // 3) Queue grouped gather + BM=64/32 EXL3 + expert RMSNorm directly on stream_ (ZERO host sync!)
-                kernels::exl3_grouped_gather_rot_in_bf16(
-                    d_normed_.as<__nv_bfloat16>(),
-                    d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
-                    d_gpu_ptask_.as<int32_t>(),
-                    d_gpu_gtoks_.as<int32_t>(),
-                    d_expert_in_rot_.as<half>(), max_pairs, H, stream_, grid_pairs);
-                if (tile_bm == 64) {
-                    kernels::exl3_grouped_prefill64_up_relu2_rot(
-                        d_expert_in_rot_.as<half>(),
+                // 3) Queue grouped gather + EXL3 (Fused FP8 m16n8k32 BM=128/64 OR FP16 BM=64/32) + expert RMSNorm (ZERO host sync!)
+                if (run_fp8_mma) {
+                    double m0 = now_ms();
+                    kernels::exl3_grouped_gather_rot_in_fp8(
+                        d_normed_.as<__nv_bfloat16>(),
                         d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
-                        d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
-                        d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
-                        cfg_.exl3_up_bpw, stream_, grid_tiles);
-                    kernels::exl3_grouped_prefill64_down_scatter(
-                        d_expert_mid_rot_.as<half>(),
-                        d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
-                        d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                        d_gpu_ptask_.as<int32_t>(),
                         d_gpu_gtoks_.as<int32_t>(),
-                        d_gpu_gslots_.as<int32_t>(),
-                        d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
-                        top_k, cfg_.exl3_down_bpw, stream_, grid_tiles);
+                        d_expert_in_rot_.data(), d_exl3_in_scales_.as<float>(),
+                        max_pairs, H, stream_, grid_pairs);
+                    double m1 = now_ms();
+                    tm_gath += (m1 - m0);
+                    if (fp8_use_128) {
+                        kernels::exl3_grouped_prefill128_fp8_up_relu2_rot(
+                            d_expert_in_rot_.data(),
+                            d_exl3_in_scales_.as<float>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
+                            cfg_.exl3_up_bpw, stream_, grid_tiles, /*min_m=*/65);
+                        double m2 = now_ms();
+                        tm_up128 += (m2 - m1);
+                        kernels::exl3_grouped_prefill64_fp8_up_relu2_rot(
+                            d_expert_in_rot_.data(),
+                            d_exl3_in_scales_.as<float>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
+                            cfg_.exl3_up_bpw, stream_, grid_tiles, /*tile_bm_arg=*/128);
+                        double m3 = now_ms();
+                        tm_up64 += (m3 - m2);
+                    } else {
+                        kernels::exl3_grouped_prefill64_fp8_up_relu2_rot(
+                            d_expert_in_rot_.data(),
+                            d_exl3_in_scales_.as<float>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
+                            cfg_.exl3_up_bpw, stream_, grid_tiles, /*tile_bm_arg=*/64);
+                        double m3 = now_ms();
+                        tm_up64 += (m3 - m1);
+                    }
+                    double m4 = now_ms();
+                    // Reuse d_expert_in_rot_ (now dead after up_proj!) for mid_fp8 -> ZERO extra VRAM!
+                    kernels::exl3_grouped_quant_f16_to_fp8(
+                        d_expert_mid_rot_.as<half>(),
+                        d_gpu_ptask_.as<int32_t>(),
+                        d_expert_in_rot_.data(), d_exl3_mid_scales_.as<float>(),
+                        max_pairs, cfg_.moe_intermediate_size, stream_, grid_pairs);
+                    double m5 = now_ms();
+                    tm_quant += (m5 - m4);
+                    if (fp8_use_128) {
+                        kernels::exl3_grouped_prefill128_fp8_down_scatter(
+                            d_expert_in_rot_.data(),
+                            d_exl3_mid_scales_.as<float>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_gpu_gtoks_.as<int32_t>(),
+                            d_gpu_gslots_.as<int32_t>(),
+                            d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
+                            top_k, cfg_.exl3_down_bpw, stream_, grid_tiles, /*min_m=*/65);
+                        double m6 = now_ms();
+                        tm_dn128 += (m6 - m5);
+                        kernels::exl3_grouped_prefill64_fp8_down_scatter(
+                            d_expert_in_rot_.data(),
+                            d_exl3_mid_scales_.as<float>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_gpu_gtoks_.as<int32_t>(),
+                            d_gpu_gslots_.as<int32_t>(),
+                            d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
+                            top_k, cfg_.exl3_down_bpw, stream_, grid_tiles, /*tile_bm_arg=*/128);
+                        double m7 = now_ms();
+                        tm_dn64 += (m7 - m6);
+                    } else {
+                        kernels::exl3_grouped_prefill64_fp8_down_scatter(
+                            d_expert_in_rot_.data(),
+                            d_exl3_mid_scales_.as<float>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_gpu_gtoks_.as<int32_t>(),
+                            d_gpu_gslots_.as<int32_t>(),
+                            d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
+                            top_k, cfg_.exl3_down_bpw, stream_, grid_tiles, /*tile_bm_arg=*/64);
+                        double m7 = now_ms();
+                        tm_dn64 += (m7 - m5);
+                    }
                 } else {
-                    kernels::exl3_grouped_prefill_up_relu2_rot(
-                        d_expert_in_rot_.as<half>(),
+                    kernels::exl3_grouped_gather_rot_in_bf16(
+                        d_normed_.as<__nv_bfloat16>(),
                         d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
-                        d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
-                        d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
-                        cfg_.exl3_up_bpw, stream_, grid_tiles);
-                    kernels::exl3_grouped_prefill_down_scatter(
-                        d_expert_mid_rot_.as<half>(),
-                        d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
-                        d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                        d_gpu_ptask_.as<int32_t>(),
                         d_gpu_gtoks_.as<int32_t>(),
-                        d_gpu_gslots_.as<int32_t>(),
-                        d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
-                        top_k, cfg_.exl3_down_bpw, stream_, grid_tiles);
+                        d_expert_in_rot_.as<half>(), max_pairs, H, stream_, grid_pairs);
+                    if (tile_bm == 64) {
+                        kernels::exl3_grouped_prefill64_up_relu2_rot(
+                            d_expert_in_rot_.as<half>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
+                            cfg_.exl3_up_bpw, stream_, grid_tiles);
+                        kernels::exl3_grouped_prefill64_down_scatter(
+                            d_expert_mid_rot_.as<half>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_gpu_gtoks_.as<int32_t>(),
+                            d_gpu_gslots_.as<int32_t>(),
+                            d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
+                            top_k, cfg_.exl3_down_bpw, stream_, grid_tiles);
+                    } else {
+                        kernels::exl3_grouped_prefill_up_relu2_rot(
+                            d_expert_in_rot_.as<half>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_expert_mid_rot_.as<half>(), max_tiles_bound, H, cfg_.moe_intermediate_size,
+                            cfg_.exl3_up_bpw, stream_, grid_tiles);
+                        kernels::exl3_grouped_prefill_down_scatter(
+                            d_expert_mid_rot_.as<half>(),
+                            d_gpu_tasks_.as<kernels::Exl3ExpertTask>(),
+                            d_gpu_prefill_tiles_.as<kernels::Exl3PrefillTile>(),
+                            d_gpu_gtoks_.as<int32_t>(),
+                            d_gpu_gslots_.as<int32_t>(),
+                            d_expert_slots_.as<__nv_bfloat16>(), max_tiles_bound, cfg_.moe_intermediate_size, H,
+                            top_k, cfg_.exl3_down_bpw, stream_, grid_tiles);
+                    }
                 }
+                double m_rms0 = now_ms();
                 kernels::ergo_expert_rmsnorm_weighted_sum(
                     d_expert_slots_.as<__nv_bfloat16>(),
                     lw.local_expert_output_norm.as<float>(),
                     d_top_ids_.as<int32_t>(), d_top_weights_.as<float>(),
                     d_branch_ptr,
                     T, H, expert_start_, num_local_experts_, top_k, eps, stream_);
+                tm_rms += (now_ms() - m_rms0);
 
                 if (!overlap_shared_roce) {
                     SPARK_CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_shared_done_, 0));
@@ -1094,18 +1321,21 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                 // stream_ is now synchronized -> d_normed_ is 100% ready for high_prio stream_shared_!
                 if (use_fp8_) {
                     gemm_fp8(d_normed_.as<__nv_bfloat16>(), lw.shared_up_fp8,
-                             d_shared_hidden_.data(), T, local_shared_inter_, H, DType::BF16, /*on_shared_stream=*/true);
+                             d_shared_hidden_.data(), T, local_shared_inter_, H, DType::BF16,
+                             /*on_shared_stream=*/true, nullptr, /*apply_relu2=*/true,
+                             /*pre_quantized=*/(H == 8192), /*out_quant_fp8=*/(local_shared_inter_ <= 8192));
                 } else {
                     gemm_bf16(d_normed_.as<__nv_bfloat16>(), lw.shared_up.as<__nv_bfloat16>(),
                               d_shared_hidden_.data(), T, local_shared_inter_, H, /*trans_b=*/false,
                               DType::BF16, stream_shared_, &lt_workspace_shared_);
+                    kernels::ergo_relu2_bf16(d_shared_hidden_.as<__nv_bfloat16>(),
+                                             d_shared_hidden_.as<__nv_bfloat16>(),
+                                             static_cast<int64_t>(T) * local_shared_inter_, stream_shared_);
                 }
-                kernels::ergo_relu2_bf16(d_shared_hidden_.as<__nv_bfloat16>(),
-                                         d_shared_hidden_.as<__nv_bfloat16>(),
-                                         static_cast<int64_t>(T) * local_shared_inter_, stream_shared_);
                 if (use_fp8_) {
                     gemm_fp8(d_shared_hidden_.as<__nv_bfloat16>(), lw.shared_down_fp8,
-                             d_shared_ptr, T, H, local_shared_inter_, DType::BF16, /*on_shared_stream=*/true);
+                             d_shared_ptr, T, H, local_shared_inter_, DType::BF16, /*on_shared_stream=*/true,
+                             nullptr, false, /*pre_quantized=*/(local_shared_inter_ <= 8192));
                 } else {
                     gemm_bf16(d_shared_hidden_.as<__nv_bfloat16>(), lw.shared_down.as<__nv_bfloat16>(),
                               d_shared_ptr, T, H, local_shared_inter_, /*trans_b=*/false,
@@ -1275,15 +1505,19 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
             double tr3 = now_ms();
             t_moe_roce += (tr3 - tr2);
 
-            // 6) Fused vectorized shared-expert RMSNorm + routed+shared sum + post-FFN RMSNorm + precomputed spherical residual + next pre-attn norm!
+            // 6) Fused vectorized shared-expert RMSNorm + routed+shared sum + post-FFN RMSNorm + precomputed spherical residual + next pre-attn norm + FP8 quant!
+            const bool skip_ffn_bf16 = (use_fp8_ && next_attn_norm != nullptr && H == 8192);
             kernels::ergo_spherical_residual_norm_ab(
                 d_branch_ptr, d_residual_.as<float>(),
                 lw.post_ffn_norm.as<float>(),
                 lw.post_ffn_alpha.as<float>(), lw.post_ffn_beta.as<float>(),
                 next_attn_norm,
                 d_shared_ptr, lw.shared_output_norm.as<float>(),
-                d_residual_.as<float>(), next_attn_norm ? d_normed_.as<__nv_bfloat16>() : nullptr,
-                T, H, eps, stream_);
+                d_residual_.as<float>(), (next_attn_norm && !skip_ffn_bf16) ? d_normed_.as<__nv_bfloat16>() : nullptr,
+                T, H, eps, stream_,
+                (use_fp8_ && next_attn_norm && H == 8192) ? d_fp8_a_.data() : nullptr,
+                (use_fp8_ && next_attn_norm && H == 8192) ? d_fp8_a_scale_.as<float>() : nullptr,
+                M_fp8_pad);
             double tr4 = now_ms();
             t_norms += (tr4 - tr3);
         }
@@ -1328,6 +1562,11 @@ void ErgoModel::forward_chunk(const int32_t* h_tokens, int T, int logits_rows,
                      "router=%.2f exl3+sh=%.2f moe_roce=%.2f | norms=%.2f lm=%.2f\n",
                      T, past_len, tot, t_attn_gemm, t_attn_flash, t_attn_roce,
                      t_router, t_exl3, t_moe_roce, t_norms, t_lm);
+        if (tm_gath > 0.0) {
+            std::fprintf(stderr,
+                         "[prof-moe] gather=%.2f up128=%.2f up64=%.2f quant=%.2f dn128=%.2f dn64=%.2f rmsnorm=%.2f\n",
+                         tm_gath, tm_up128, tm_up64, tm_quant, tm_dn128, tm_dn64, tm_rms);
+        }
     }
 }
 
@@ -1510,6 +1749,7 @@ int32_t ErgoModel::prefill(const std::vector<int32_t>& prompt_tokens, const Samp
     spec_queue_.clear();
     pld_cooldown_ = 0;
     pld_streak_ = false;
+    pld_streak_level_ = 0;
     last_pld_mismatch_pos_ = -1;
     tokens_since_pld_hit_ = 9999;
     chain2_pause_ = 0;
@@ -1705,80 +1945,94 @@ int32_t ErgoModel::decode_step(int32_t token_id, const SamplingParams& sp) {
 
     ErgoDSpark::DraftTree tree{};
     bool used_direct_pld = false;
+    bool used_tail_pld = false;
     bool used_chain2 = false;
     const bool was_pld_streak = pld_streak_;
 
-    // 1A. High-Precision 8-Gram Entry + Divergence-Aware Adaptive PLD-16 / PLD-32 (0.00ms propose!):
-    //     - 8-gram cold entry (>=3 distinct transitions) guarantees 0 false triggers on prose or novel C++20!
-    //     - If codebase occurrences diverge within <14 tokens (e.g. `_30` vs `_29` vs `_Master`), stay in fast M_pad=16
-    //       and graft 6-token alt branch so module edits never drop streak or pay M_pad=32 on variable identifiers!
-    //     - When invariant across >=14 tokens after a full hit, expand to full M_pad=32 (32 tokens/pass, 145+ tok/s)!
+    // 1A. High-Precision Adaptive Multi-Tier PLD (16 -> 32 -> 48 -> 64 tokens/pass, 0.00ms propose!):
+    //     - Cold entry: tries 8-gram first, then high-entropy 6-gram (>=4 distinct transitions, >=10 cont tokens) inside M_pad=16!
+    //     - Streak entry: uses 5-gram and scales up 16 -> 32 -> 48 -> 64 on verified full-block hits (~180-200 tok/s peak)!
+    //     - Divergence-aware: stays in fast M_pad=16 with alt-branch if codebase occurrences diverge within <14 tokens!
     if (pld_cooldown_ == 0 && cached_tokens_.size() >= 24) {
         const size_t cn = cached_tokens_.size();
         const bool full_hit_expand = (tokens_since_pld_hit_ == 0 && last_pld_mismatch_pos_ == -2);
-        const int pat_len = was_pld_streak ? 6 : 8;
-        const int search_cap = full_hit_expand ? MAX_PLD_STREAK_PROPOSAL : MAX_PLD_PROPOSAL;
-        int32_t pat_buf[8];
-        for (int j = 0; j < pat_len - 1; ++j) {
-            pat_buf[j] = cached_tokens_[cn - (pat_len - 1) + j];
-        }
-        pat_buf[pat_len - 1] = token_id;
+        const int tier_cap = (!full_hit_expand || pld_streak_level_ <= 0)
+                                 ? MAX_PLD_PROPOSAL
+                                 : ((pld_streak_level_ == 1) ? MAX_PLD_STREAK_PROPOSAL : MAX_PLD_STREAK3_PROPOSAL);
+        std::vector<int32_t> cont1, cont2;
+        int div_idx = -1;
+        bool pld_hit = false;
 
-        int distinct_adj = 0;
-        for (int j = 1; j < pat_len; ++j) {
-            if (pat_buf[j] != pat_buf[j - 1]) ++distinct_adj;
-        }
-        if (distinct_adj >= 3) {
-            std::vector<int32_t> cont1, cont2;
-            int div_idx = -1;
-            const int min_c = was_pld_streak ? 6 : 8;
-            if (pld_find_matches(pat_buf, pat_len, min_c, search_cap - 1, cont1, &cont2, &div_idx)) {
-                const bool early_div = (div_idx >= 0 && div_idx < 14 && !cont2.empty());
-                const int pld_cap = (full_hit_expand && !early_div) ? MAX_PLD_STREAK_PROPOSAL : MAX_PLD_PROPOSAL;
-                if (static_cast<int>(cont1.size()) > pld_cap - 1) {
-                    cont1.resize(pld_cap - 1);
-                }
-                // Only sacrifice spine slots for alt-branch when divergence is immediate (div_idx < 4);
-                // for div_idx in 4..13, keeping all 15 spine tokens inside M_pad=16 avoids truncating edited modules!
-                const bool add_alt = (was_pld_streak && early_div && div_idx < (full_hit_expand ? 4 : 10));
-                const int alt_keep = add_alt ? std::min(full_hit_expand ? 4 : 6, static_cast<int>(cont2.size())) : 0;
-                const int spine_len = add_alt
-                    ? std::max(div_idx + 1, std::min(static_cast<int>(cont1.size()), pld_cap - 1 - alt_keep))
-                    : static_cast<int>(cont1.size());
-                const int n_spine = 1 + spine_len;
-                tree.num_nodes = n_spine;
-                tree.tokens[0] = token_id;
-                tree.parents[0] = -1;
-                tree.depths[0] = 0;
-                tree.attn_masks[0] = 1u;
-                for (int i = 1; i < n_spine; ++i) {
-                    tree.tokens[i] = cont1[i - 1];
-                    tree.parents[i] = i - 1;
-                    tree.depths[i] = i;
-                    tree.attn_masks[i] = tree.attn_masks[i - 1] | (1u << i);
-                }
-                tree.has_branches = false;
-                if (add_alt && div_idx < n_spine) {
-                    int p = div_idx;
-                    for (int ai = 0; ai < alt_keep; ++ai) {
-                        if (tree.num_nodes >= pld_cap) break;
-                        int u = tree.num_nodes++;
-                        tree.tokens[u] = cont2[ai];
-                        tree.parents[u] = p;
-                        tree.depths[u] = tree.depths[p] + 1;
-                        tree.attn_masks[u] = tree.attn_masks[p] | (1u << u);
-                        tree.has_branches = true;
-                        p = u;
-                    }
-                }
-                used_direct_pld = true;
+        auto try_pld_gram = [&](int plen, int min_dist, int min_c, int max_c) -> bool {
+            if (cn < static_cast<size_t>(plen + min_c + 4)) return false;
+            int32_t pat_buf[8];
+            for (int j = 0; j < plen - 1; ++j) pat_buf[j] = cached_tokens_[cn - (plen - 1) + j];
+            pat_buf[plen - 1] = token_id;
+            int distinct_adj = 0;
+            for (int j = 1; j < plen; ++j) {
+                if (pat_buf[j] != pat_buf[j - 1]) ++distinct_adj;
             }
+            if (distinct_adj < min_dist) return false;
+            return pld_find_matches(pat_buf, plen, min_c, max_c, cont1, &cont2, &div_idx);
+        };
+
+        if (was_pld_streak) {
+            pld_hit = try_pld_gram(6, 3, 6, tier_cap - 1);
+        } else {
+            pld_hit = try_pld_gram(8, 3, 8, tier_cap - 1);
+        }
+
+        if (pld_hit) {
+            const bool early_div = (div_idx >= 0 && div_idx < 14 && !cont2.empty());
+            const bool enough_for_64 = (static_cast<int>(cont1.size()) >= 48);
+            const int eff_tier = (tier_cap >= MAX_PLD_STREAK3_PROPOSAL && !enough_for_64)
+                                     ? MAX_PLD_STREAK_PROPOSAL
+                                     : tier_cap;
+            const int pld_cap = (full_hit_expand && !early_div) ? eff_tier : MAX_PLD_PROPOSAL;
+            if (static_cast<int>(cont1.size()) > pld_cap - 1) {
+                cont1.resize(pld_cap - 1);
+            }
+            // Only graft alt-branch when pld_cap <= 32 (uint32_t tree mask limit) and divergence is immediate!
+            const bool add_alt = (was_pld_streak && early_div && pld_cap <= 32 &&
+                                  div_idx < (full_hit_expand ? 4 : 10));
+            const int alt_keep = add_alt ? std::min(full_hit_expand ? 4 : 6, static_cast<int>(cont2.size())) : 0;
+            const int spine_len = add_alt
+                ? std::max(div_idx + 1, std::min(static_cast<int>(cont1.size()), pld_cap - 1 - alt_keep))
+                : static_cast<int>(cont1.size());
+            const int n_spine = 1 + spine_len;
+            tree.num_nodes = n_spine;
+            tree.tokens[0] = token_id;
+            tree.parents[0] = -1;
+            tree.depths[0] = 0;
+            tree.attn_masks[0] = 1u;
+            for (int i = 1; i < n_spine; ++i) {
+                tree.tokens[i] = cont1[i - 1];
+                tree.parents[i] = i - 1;
+                tree.depths[i] = i;
+                if (i < 32) tree.attn_masks[i] = tree.attn_masks[i - 1] | (1u << i);
+            }
+            tree.has_branches = false;
+            if (add_alt && div_idx < n_spine) {
+                int p = div_idx;
+                for (int ai = 0; ai < alt_keep; ++ai) {
+                    if (tree.num_nodes >= pld_cap || tree.num_nodes >= 32) break;
+                    int u = tree.num_nodes++;
+                    tree.tokens[u] = cont2[ai];
+                    tree.parents[u] = p;
+                    tree.depths[u] = tree.depths[p] + 1;
+                    tree.attn_masks[u] = tree.attn_masks[p] | (1u << u);
+                    tree.has_branches = true;
+                    p = u;
+                }
+            }
+            used_direct_pld = true;
         }
     }
 
-    // 1B. Single-pass High-ROI Micro-Tree (Ergo-dspark) + 5-Gram Surviving-Spine Tail PLD + Selective High-Conf Chain-16!
+    // 1B. Single-pass High-ROI Micro-Tree (Ergo-dspark) + 4/5-Gram Spine Tail PLD + Branched/Linear High-Conf Chain-16!
     if (!used_direct_pld) {
         pld_streak_ = false;
+        pld_streak_level_ = 0;
         if (pld_cooldown_ > 0) --pld_cooldown_;
         if (chain2_pause_ > 0) --chain2_pause_;
         if (max_tree_nodes_ >= 2) {
@@ -1790,10 +2044,11 @@ int32_t ErgoModel::decode_step(int32_t token_id, const SamplingParams& sp) {
                 ErgoDSpark::BLOCK_SIZE,
                 sp.temperature);
 
-            // First try 0.00ms exact 5-gram codebase tail extension when primary spine survived all 8 steps!
+            // First try 0.00ms exact 5-gram codebase tail extension whenever spine depth >= 5!
             bool pld_extended = false;
-            const int room = MAX_PLD_PROPOSAL - tree.num_nodes;
-            if (tree.spine_survived_8 && room >= 3 && tree.last_spine_node > 0) {
+            const int max_tail_cap = (!tree.has_branches) ? 24 : MAX_PLD_PROPOSAL;
+            const int room = max_tail_cap - tree.num_nodes;
+            if (tree.last_spine_node > 0 && tree.depths[tree.last_spine_node] >= 5 && room >= 3) {
                 int spine_chain[12];
                 int sc_len = 0;
                 int cur_s = tree.last_spine_node;
@@ -1801,34 +2056,39 @@ int32_t ErgoModel::decode_step(int32_t token_id, const SamplingParams& sp) {
                     spine_chain[sc_len++] = tree.tokens[cur_s];
                     cur_s = tree.parents[cur_s];
                 }
+                std::vector<int32_t> cont;
                 if (sc_len == 5) {
                     const int32_t tail5[5] = {
                         spine_chain[4], spine_chain[3], spine_chain[2], spine_chain[1], spine_chain[0]
                     };
-                    std::vector<int32_t> cont;
-                    if (pld_find_matches(tail5, 5, /*min_cont=*/3, /*max_cont=*/room, cont)) {
+                    if (pld_find_matches(tail5, 5, /*min_cont=*/4, /*max_cont=*/room, cont) && !cont.empty()) {
+                        const int eff_cap = (tree.spine_survived_8 && !tree.has_branches && static_cast<int>(cont.size()) >= 14)
+                                                ? max_tail_cap
+                                                : MAX_PLD_PROPOSAL;
                         int p = tree.last_spine_node;
                         for (int32_t ctok : cont) {
-                            if (tree.num_nodes >= MAX_PLD_PROPOSAL) break;
+                            if (tree.num_nodes >= eff_cap) break;
                             int u = tree.num_nodes++;
                             tree.tokens[u] = ctok;
                             tree.parents[u] = p;
                             tree.depths[u] = tree.depths[p] + 1;
-                            tree.attn_masks[u] = tree.attn_masks[p] | (1u << u);
+                            if (u < 32) tree.attn_masks[u] = tree.attn_masks[p] | (1u << u);
                             if (p != u - 1) tree.has_branches = true;
                             p = u;
                         }
                         pld_extended = true;
+                        used_tail_pld = true;
                     }
                 }
             }
 
-            // Selective High-Confidence Neural Chain-16 for 100% novel code (fires ONLY on unbranched 9-node spine
-            // with cumulative 8-step confidence >= 0.34, inside the SAME M_pad=16 Ergo 1.1T verify pass!)
+            // Selective High-Confidence Neural Chain-16 for novel code (unbranched 9-node confident spines only!)
+            const bool chain2_conf_ok =
+                (tree.last_spine_cp >= 0.26f) ||
+                (tree.last_spine_cp >= 0.20f && tree.last_spine_step_p >= 0.72f);
             if (!pld_extended && chain2_enabled_ && chain2_pause_ == 0 &&
                 tree.spine_survived_8 && !tree.has_branches &&
-                tree.num_nodes == ErgoDSpark::BLOCK_SIZE + 1 &&
-                tree.last_spine_cp >= 0.34f) {
+                tree.num_nodes == ErgoDSpark::BLOCK_SIZE + 1 && chain2_conf_ok) {
                 int n_added = dspark_.extend_tree_chain2(
                     tree, tok_embeddings_.data(), embed_dtype_,
                     lm_head_.as<__nv_bfloat16>(), use_lm_head_fp8_ ? &lm_head_fp8_ : nullptr,
@@ -1891,22 +2151,40 @@ int32_t ErgoModel::decode_step(int32_t token_id, const SamplingParams& sp) {
         const bool alt_full_hit = (tree.has_branches && accepted >= 5 && h_win[accepted - 1] == n_prop - 1);
         const bool full_hit = (spine_full_hit || alt_full_hit);
         last_pld_mismatch_pos_ = full_hit ? -2 : -1;
-        if (accepted >= 8 || alt_full_hit) {
+        if (full_hit) {
             pld_streak_ = true;
+            pld_streak_level_ = std::min(3, pld_streak_level_ + 1);
+            pld_cooldown_ = 0;
+            tokens_since_pld_hit_ = 0;
+        } else if (accepted >= 8) {
+            pld_streak_ = true;
+            pld_streak_level_ = (accepted >= 16) ? std::max(1, pld_streak_level_ - 1) : 0;
             pld_cooldown_ = 0;
             tokens_since_pld_hit_ = 0;
         } else if (accepted >= 5) {
             pld_streak_ = false;
+            pld_streak_level_ = 0;
             pld_cooldown_ = 0;
             tokens_since_pld_hit_ = 0;
         } else {
             pld_streak_ = false;
+            pld_streak_level_ = 0;
             tokens_since_pld_hit_ += accepted;
             pld_cooldown_ = (accepted < 3) ? 8 : 2;
         }
     } else {
-        last_pld_mismatch_pos_ = -1;
-        tokens_since_pld_hit_ += accepted;
+        // If post-DSpark 5-gram tail PLD hit 100% of a >= 16-token extension (e.g. 24/24!), promote IMMEDIATELY to streak PLD-32/48!
+        if (used_tail_pld && !tree.has_branches && accepted == n_prop && n_prop >= MAX_PLD_PROPOSAL) {
+            pld_streak_ = true;
+            pld_streak_level_ = (n_prop >= 24) ? 2 : 1;
+            last_pld_mismatch_pos_ = -2;
+            pld_cooldown_ = 0;
+            tokens_since_pld_hit_ = 0;
+        } else {
+            last_pld_mismatch_pos_ = -1;
+            pld_streak_level_ = 0;
+            tokens_since_pld_hit_ += accepted;
+        }
         if (used_chain2 && accepted <= ErgoDSpark::BLOCK_SIZE + 1) {
             chain2_pause_ = 4;
         }
@@ -1930,7 +2208,9 @@ int32_t ErgoModel::decode_step(int32_t token_id, const SamplingParams& sp) {
     spec_blocks_ += 1;
     spec_accepted_total_ += accepted;
 
-    if (comm_->rank() == 0 && (profile_enabled_ || std::getenv("SPARK_PROFILE"))) {
+    if (comm_->rank() == 0 &&
+        (profile_enabled_ || std::getenv("SPARK_PROFILE") != nullptr ||
+         ::access("/tmp/spark_profile", F_OK) == 0)) {
         double ms_prop = std::chrono::duration<double, std::milli>(td1 - td0).count();
         double ms_ver = std::chrono::duration<double, std::milli>(td2 - td1).count();
         double ms_ing = std::chrono::duration<double, std::milli>(td3 - td2).count();

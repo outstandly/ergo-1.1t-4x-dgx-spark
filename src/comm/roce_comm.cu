@@ -479,6 +479,8 @@ public:
         if (listen_fd_ >= 0) ::close(listen_fd_);
     }
 
+    void set_pipelined(bool enable) override { allow_pipeline_ = enable; }
+
     int rank() const override { return rank_; }
     int world_size() const override { return world_; }
 
@@ -502,6 +504,108 @@ public:
                 size_t slice_bytes = slice_elems * elem_sz;
 
                 if (use_fp8_wire_ && dtype == DType::BF16 && (slice_elems & 127ull) == 0) {
+                    // 4/8-subchunk Pipelined FP8 Reduce-Scatter + AllGather for prefill payloads (>= 16 MiB):
+                    // Overlaps GPU pack(s+1), reduce(s), and unpack(s-1) behind active 100 GbE RDMA transfers!
+                    const int P = (chunk_bytes >= 64 * 1024 * 1024) ? 8 : 4;
+                    const size_t sub_elems = chunk_elems / static_cast<size_t>(P);
+                    const size_t sub_slice_elems = sub_elems / static_cast<size_t>(world_);
+                    const size_t sub_comp_bytes = sub_slice_elems + (sub_slice_elems >> 7) * sizeof(float);
+                    const size_t sub_comp_stride = (sub_comp_bytes + 255ull) & ~255ull;
+                    const bool can_pipe =
+                        allow_pipeline_ &&
+                        (chunk_bytes >= 16 * 1024 * 1024) &&
+                        ((chunk_elems % (static_cast<size_t>(P) * static_cast<size_t>(world_) * 128ull)) == 0) &&
+                        (static_cast<size_t>(P) * static_cast<size_t>(world_) * sub_comp_stride <= max_chunk_bytes_);
+                    if (can_pipe) {
+                        const size_t sub_total_blks = sub_elems >> 7;
+                        const size_t sub_slice_blks = sub_slice_elems >> 7;
+                        const int p_ctas = static_cast<int>(std::max<size_t>(1, std::min<size_t>((sub_total_blks + 7) / 8, 1024)));
+                        const int r_ctas = static_cast<int>(std::max<size_t>(1, std::min<size_t>((sub_slice_blks + 7) / 8, 1024)));
+
+                        uint64_t rseq_s[8], rseq_a[8], pack_gseq[8];
+                        for (int s = 0; s < P; ++s) rseq_s[s] = ++seq_;
+                        for (int s = 0; s < P; ++s) rseq_a[s] = ++seq_;
+
+                        const __nv_bfloat16* src_b16 = reinterpret_cast<const __nv_bfloat16*>(src_chunk);
+                        __nv_bfloat16* dst_b16 = reinterpret_cast<__nv_bfloat16*>(dst_chunk);
+
+                        auto launch_pack = [&](int s) -> uint64_t {
+                            uint64_t gs = ++gpu_seq_;
+                            roce_scatter_fp8_pack_and_signal_k<<<p_ctas, 256, 0, stream>>>(
+                                src_b16 + static_cast<size_t>(s) * sub_elems,
+                                static_cast<uint8_t*>(send_dev_ptr(0)) + static_cast<size_t>(s) * world_ * sub_comp_stride,
+                                static_cast<uint8_t*>(recv_dev_ptr(0, rank_)) + static_cast<size_t>(s) * sub_comp_stride,
+                                sub_slice_elems, sub_comp_stride, world_, rank_,
+                                d_cta_counter_.as<uint32_t>(), gpu_done_seq_.as<unsigned long long>(),
+                                static_cast<unsigned long long>(gs));
+                            SPARK_CUDA_CHECK(cudaGetLastError());
+                            return gs;
+                        };
+                        auto launch_reduce = [&](int s) -> uint64_t {
+                            uint64_t gs = ++gpu_seq_;
+                            roce_reduce_fp8_dual_and_signal_k<<<r_ctas, 256, 0, stream>>>(
+                                static_cast<const uint8_t*>(recv_dev_ptr(0, 0)) + static_cast<size_t>(s) * sub_comp_stride,
+                                static_cast<uint8_t*>(send_dev_ptr(1)) + static_cast<size_t>(s) * sub_comp_stride,
+                                dst_b16 + static_cast<size_t>(s) * sub_elems + static_cast<size_t>(rank_) * sub_slice_elems,
+                                max_chunk_bytes_, sub_slice_elems, world_,
+                                d_cta_counter_.as<uint32_t>(), gpu_done_seq_.as<unsigned long long>(),
+                                static_cast<unsigned long long>(gs));
+                            SPARK_CUDA_CHECK(cudaGetLastError());
+                            return gs;
+                        };
+                        auto launch_unpack = [&](int s) {
+                            roce_unpack_fp8_peers_k<<<dim3(r_ctas, world_), 256, 0, stream>>>(
+                                static_cast<const uint8_t*>(recv_dev_ptr(1, 0)) + static_cast<size_t>(s) * sub_comp_stride,
+                                dst_b16 + static_cast<size_t>(s) * sub_elems,
+                                max_chunk_bytes_, sub_slice_elems, world_, rank_);
+                            SPARK_CUDA_CHECK(cudaGetLastError());
+                        };
+
+                        // Kick off sub-chunk 0 pack -> Scatter(0)
+                        pack_gseq[0] = launch_pack(0);
+                        wait_gpu_seq(pack_gseq[0]);
+                        *send_flag_host_ptr(0) = rseq_s[0];
+                        post_scatter_peers_off(0, 0, 0, sub_comp_stride, sub_comp_bytes, rseq_s[0]);
+
+                        for (int s = 0; s < P; ++s) {
+                            if (s + 1 < P) {
+                                pack_gseq[s + 1] = launch_pack(s + 1);
+                            }
+                            wait_all_peers(0, rseq_s[s]);
+                            std::atomic_thread_fence(std::memory_order_acquire);
+
+                            uint64_t red_gs = launch_reduce(s);
+
+                            if (s + 1 < P) {
+                                wait_gpu_seq(pack_gseq[s + 1]);
+                                *send_flag_host_ptr(0) = rseq_s[s + 1];
+                                post_scatter_peers_off(
+                                    0, static_cast<size_t>(s + 1) * world_ * sub_comp_stride,
+                                    static_cast<size_t>(s + 1) * sub_comp_stride,
+                                    sub_comp_stride, sub_comp_bytes, rseq_s[s + 1]);
+                            }
+
+                            wait_gpu_seq(red_gs);
+                            *send_flag_host_ptr(1) = rseq_a[s];
+                            post_all_peers_off(
+                                1, static_cast<size_t>(s) * sub_comp_stride,
+                                static_cast<size_t>(s) * sub_comp_stride,
+                                sub_comp_bytes, rseq_a[s]);
+
+                            if (s > 0) {
+                                wait_all_peers(1, rseq_a[s - 1]);
+                                std::atomic_thread_fence(std::memory_order_acquire);
+                                launch_unpack(s - 1);
+                            }
+                        }
+                        wait_all_peers(1, rseq_a[P - 1]);
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        launch_unpack(P - 1);
+
+                        offset_elems += chunk_elems;
+                        continue;
+                    }
+
                     const size_t comp_slice_bytes = slice_elems + (slice_elems >> 7) * sizeof(float);
                     const size_t total_blks128 = chunk_elems >> 7;
                     const size_t slice_blks128 = slice_elems >> 7;
@@ -509,6 +613,7 @@ public:
                     const int red_ctas = static_cast<int>(std::max<size_t>(1, std::min<size_t>((slice_blks128 + 7) / 8, 1024)));
 
                     uint64_t seq1 = ++seq_;
+                    uint64_t gseq1 = ++gpu_seq_;
                     int slot1 = static_cast<int>(seq1 & 1ull);
                     roce_scatter_fp8_pack_and_signal_k<<<pack_ctas, 256, 0, stream>>>(
                         reinterpret_cast<const __nv_bfloat16*>(src_chunk),
@@ -516,9 +621,9 @@ public:
                         static_cast<uint8_t*>(recv_dev_ptr(slot1, rank_)),
                         slice_elems, comp_slice_bytes, world_, rank_,
                         d_cta_counter_.as<uint32_t>(), gpu_done_seq_.as<unsigned long long>(),
-                        static_cast<unsigned long long>(seq1));
+                        static_cast<unsigned long long>(gseq1));
                     SPARK_CUDA_CHECK(cudaGetLastError());
-                    wait_gpu_seq(seq1);
+                    wait_gpu_seq(gseq1);
 
                     *send_flag_host_ptr(slot1) = seq1;
                     post_scatter_peers(slot1, comp_slice_bytes, seq1);
@@ -526,6 +631,7 @@ public:
                     std::atomic_thread_fence(std::memory_order_acquire);
 
                     uint64_t seq2 = ++seq_;
+                    uint64_t gseq2 = ++gpu_seq_;
                     int slot2 = static_cast<int>(seq2 & 1ull);
                     roce_reduce_fp8_dual_and_signal_k<<<red_ctas, 256, 0, stream>>>(
                         static_cast<const uint8_t*>(recv_dev_ptr(slot1, 0)),
@@ -533,9 +639,9 @@ public:
                         reinterpret_cast<__nv_bfloat16*>(dst_chunk + static_cast<size_t>(rank_) * slice_bytes),
                         max_chunk_bytes_, slice_elems, world_,
                         d_cta_counter_.as<uint32_t>(), gpu_done_seq_.as<unsigned long long>(),
-                        static_cast<unsigned long long>(seq2));
+                        static_cast<unsigned long long>(gseq2));
                     SPARK_CUDA_CHECK(cudaGetLastError());
-                    wait_gpu_seq(seq2);
+                    wait_gpu_seq(gseq2);
 
                     *send_flag_host_ptr(slot2) = seq2;
                     post_all_peers(slot2, comp_slice_bytes, seq2);
@@ -553,9 +659,10 @@ public:
 
                 // Phase 1: Zero-redundant-copy Reduce-Scatter pack + GPU signal (0.75*N wire bytes, zero driver sync!)
                 uint64_t seq1 = ++seq_;
+                uint64_t gseq1 = ++gpu_seq_;
                 int slot1 = static_cast<int>(seq1 & 1ull);
                 scatter_pack_and_wait_gpu(src_chunk, send_dev_ptr(slot1), recv_dev_ptr(slot1, rank_),
-                                          chunk_bytes, slice_bytes, seq1, stream);
+                                          chunk_bytes, slice_bytes, gseq1, stream);
 
                 *send_flag_host_ptr(slot1) = seq1;
                 post_scatter_peers(slot1, slice_bytes, seq1);
@@ -564,10 +671,11 @@ public:
 
                 // Reduce our owned slice directly into BOTH slot2 send buffer AND dst_chunk[rank_] + GPU signal!
                 uint64_t seq2 = ++seq_;
+                uint64_t gseq2 = ++gpu_seq_;
                 int slot2 = static_cast<int>(seq2 & 1ull);
                 reduce_strided_dual_and_wait_gpu(
                     slot1, send_dev_ptr(slot2), dst_chunk + static_cast<size_t>(rank_) * slice_bytes,
-                    slice_elems, dtype, seq2, stream);
+                    slice_elems, dtype, gseq2, stream);
 
                 // Phase 2: AllGather reduced slices (0.75*N wire bytes)
                 *send_flag_host_ptr(slot2) = seq2;
@@ -589,15 +697,16 @@ public:
                 const int ctas = static_cast<int>(std::max<size_t>(1, std::min<size_t>((blks128 + 7) / 8, 256)));
 
                 uint64_t seq = ++seq_;
+                uint64_t gseq = ++gpu_seq_;
                 int slot = static_cast<int>(seq & 1ull);
                 roce_oneshot_fp8_pack_and_signal_k<<<ctas, 256, 0, stream>>>(
                     reinterpret_cast<const __nv_bfloat16*>(src_chunk),
                     static_cast<uint8_t*>(send_dev_ptr(slot)),
                     chunk_elems,
                     d_cta_counter_.as<uint32_t>(), gpu_done_seq_.as<unsigned long long>(),
-                    static_cast<unsigned long long>(seq));
+                    static_cast<unsigned long long>(gseq));
                 SPARK_CUDA_CHECK(cudaGetLastError());
-                wait_gpu_seq(seq);
+                wait_gpu_seq(gseq);
 
                 *send_flag_host_ptr(slot) = seq;
                 post_all_peers(slot, comp_bytes, seq);
@@ -613,8 +722,9 @@ public:
             } else {
                 // Tiny latency-bound decode payloads (< 64 KiB, e.g. T=1..3): 1-round One-Shot BF16/FP32 AllReduce!
                 uint64_t seq = ++seq_;
+                uint64_t gseq = ++gpu_seq_;
                 int slot = static_cast<int>(seq & 1ull);
-                pack_and_wait_gpu(src_chunk, send_dev_ptr(slot), recv_dev_ptr(slot, rank_), chunk_bytes, seq, stream);
+                pack_and_wait_gpu(src_chunk, send_dev_ptr(slot), recv_dev_ptr(slot, rank_), chunk_bytes, gseq, stream);
 
                 *send_flag_host_ptr(slot) = seq;
                 post_all_peers(slot, chunk_bytes, seq);
@@ -638,8 +748,9 @@ public:
         }
 
         uint64_t seq = ++seq_;
+        uint64_t gseq = ++gpu_seq_;
         int slot = static_cast<int>(seq & 1ull);
-        pack_and_wait_gpu(src, send_dev_ptr(slot), recv_dev_ptr(slot, rank_), chunk_bytes, seq, stream);
+        pack_and_wait_gpu(src, send_dev_ptr(slot), recv_dev_ptr(slot, rank_), chunk_bytes, gseq, stream);
 
         *send_flag_host_ptr(slot) = seq;
         post_all_peers(slot, chunk_bytes, seq);
@@ -664,8 +775,9 @@ public:
         }
 
         uint64_t seq = ++seq_;
+        uint64_t gseq = ++gpu_seq_;
         int slot = static_cast<int>(seq & 1ull);
-        pack_and_wait_gpu(src_dev, send_dev_ptr(slot), recv_dev_ptr(slot, rank_), chunk_bytes, seq, stream);
+        pack_and_wait_gpu(src_dev, send_dev_ptr(slot), recv_dev_ptr(slot, rank_), chunk_bytes, gseq, stream);
 
         *send_flag_host_ptr(slot) = seq;
         post_all_peers(slot, chunk_bytes, seq);
@@ -924,16 +1036,21 @@ private:
     }
 
     void post_all_peers(int slot, size_t chunk_bytes, uint64_t seq) {
+        post_all_peers_off(slot, 0, 0, chunk_bytes, seq);
+    }
+
+    void post_all_peers_off(int slot, size_t send_off, size_t recv_off, size_t chunk_bytes, uint64_t seq) {
         // Reap any completed CQEs before posting so SQ never fills
         drain_cq(false);
 
         int posted_signaled = 0;
+        uint8_t* sbase = static_cast<uint8_t*>(send_host_ptr(slot)) + send_off;
         for (int p = 0; p < world_; ++p) {
             if (p == rank_) continue;
             const auto& rem = peer_info_[p];
 
             ibv_sge data_sge {};
-            data_sge.addr = reinterpret_cast<uint64_t>(send_host_ptr(slot));
+            data_sge.addr = reinterpret_cast<uint64_t>(sbase);
             data_sge.length = static_cast<uint32_t>(chunk_bytes);
             data_sge.lkey = mr_->lkey;
 
@@ -942,7 +1059,7 @@ private:
             data_wr.sg_list = &data_sge;
             data_wr.num_sge = 1;
             data_wr.opcode = IBV_WR_RDMA_WRITE;
-            data_wr.wr.rdma.remote_addr = rem.recv_data_addr[slot];
+            data_wr.wr.rdma.remote_addr = rem.recv_data_addr[slot] + recv_off;
             data_wr.wr.rdma.rkey = rem.rkey;
 
             ibv_sge flag_sge {};
@@ -975,15 +1092,20 @@ private:
     }
 
     void post_scatter_peers(int slot, size_t slice_bytes, uint64_t seq) {
+        post_scatter_peers_off(slot, 0, 0, slice_bytes, slice_bytes, seq);
+    }
+
+    void post_scatter_peers_off(int slot, size_t send_off, size_t recv_off,
+                                size_t peer_stride, size_t slice_bytes, uint64_t seq) {
         drain_cq(false);
         int posted_signaled = 0;
-        uint8_t* sbase = static_cast<uint8_t*>(send_host_ptr(slot));
+        uint8_t* sbase = static_cast<uint8_t*>(send_host_ptr(slot)) + send_off;
         for (int p = 0; p < world_; ++p) {
             if (p == rank_) continue;
             const auto& rem = peer_info_[p];
 
             ibv_sge data_sge {};
-            data_sge.addr = reinterpret_cast<uint64_t>(sbase + static_cast<size_t>(p) * slice_bytes);
+            data_sge.addr = reinterpret_cast<uint64_t>(sbase + static_cast<size_t>(p) * peer_stride);
             data_sge.length = static_cast<uint32_t>(slice_bytes);
             data_sge.lkey = mr_->lkey;
 
@@ -992,7 +1114,7 @@ private:
             data_wr.sg_list = &data_sge;
             data_wr.num_sge = 1;
             data_wr.opcode = IBV_WR_RDMA_WRITE;
-            data_wr.wr.rdma.remote_addr = rem.recv_data_addr[slot];
+            data_wr.wr.rdma.remote_addr = rem.recv_data_addr[slot] + recv_off;
             data_wr.wr.rdma.rkey = rem.rkey;
 
             ibv_sge flag_sge {};
@@ -1112,6 +1234,7 @@ private:
     size_t max_chunk_bytes_ = 0;
     bool use_fp8_wire_ = true;
     bool use_fp8_decode_wire_ = true;
+    bool allow_pipeline_ = true;
 
     int listen_fd_ = -1;
     std::vector<int> ctrl_fds_;
@@ -1128,6 +1251,7 @@ private:
     DeviceBuffer d_cta_counter_;
     DeviceBuffer gpu_done_seq_;
     uint64_t seq_ = 0;
+    uint64_t gpu_seq_ = 0;
     int inflight_cqe_ = 0;
 };
 

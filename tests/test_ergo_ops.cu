@@ -102,6 +102,37 @@ int main() {
         }
         std::printf("[PASS] spherical_residual_norm: max_err_res=%.3e, max_err_next=%.3e\n", max_err_r, max_err_n);
         if (max_err_r > 1e-4 || max_err_n > 2e-2) return 1;
+
+        // 1b. Verify vectorized spherical_residual_norm_ab + fused FP8 quant matches quant_bf16_to_fp8_per_row bit-for-bit!
+        const int M_pad = 16;
+        DeviceBuffer d_al, d_be, d_ro2, d_no2, d_fp8_fused, d_sc_fused, d_fp8_ref, d_sc_ref;
+        d_al.alloc(H * 4); d_be.alloc(H * 4); d_ro2.alloc(T * H * 4); d_no2.alloc(T * H * 2);
+        d_fp8_fused.alloc(M_pad * H); d_sc_fused.alloc(M_pad * 4);
+        d_fp8_ref.alloc(M_pad * H); d_sc_ref.alloc(M_pad * 4);
+        kernels::ergo_precompute_spherical_ab(d_sc.as<float>(), d_al.as<float>(), d_be.as<float>(), H, stream);
+        kernels::ergo_spherical_residual_norm_ab(
+            d_b.as<__nv_bfloat16>(), d_r.as<float>(), d_pw.as<float>(),
+            d_al.as<float>(), d_be.as<float>(), d_nw.as<float>(),
+            d_s.as<__nv_bfloat16>(), d_sw.as<float>(),
+            d_ro2.as<float>(), d_no2.as<__nv_bfloat16>(),
+            T, H, eps, stream,
+            d_fp8_fused.data(), d_sc_fused.as<float>(), M_pad);
+        kernels::ergo_quant_bf16_to_fp8_per_row(
+            d_no2.as<__nv_bfloat16>(), d_fp8_ref.data(), d_sc_ref.as<float>(), T, M_pad, H, stream);
+        cudaStreamSynchronize(stream);
+        std::vector<uint8_t> hf(M_pad * H), hr(M_pad * H);
+        std::vector<float> sf(M_pad), sr(M_pad);
+        cudaMemcpy(hf.data(), d_fp8_fused.data(), M_pad * H, cudaMemcpyDeviceToHost);
+        cudaMemcpy(hr.data(), d_fp8_ref.data(), M_pad * H, cudaMemcpyDeviceToHost);
+        cudaMemcpy(sf.data(), d_sc_fused.data(), M_pad * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(sr.data(), d_sc_ref.data(), M_pad * 4, cudaMemcpyDeviceToHost);
+        int fp8_diffs = 0;
+        for (size_t i = 0; i < hf.size(); ++i) if (hf[i] != hr[i]) ++fp8_diffs;
+        float sc_err = 0.0f;
+        for (int i = 0; i < M_pad; ++i) sc_err = std::max(sc_err, std::abs(sf[i] - sr[i]));
+        std::printf("[%s] spherical_residual_norm_ab fused FP8: byte_diffs=%d, max_scale_err=%.3e\n",
+                    (fp8_diffs == 0 && sc_err < 1e-7f) ? "PASS" : "FAIL", fp8_diffs, sc_err);
+        if (fp8_diffs != 0 || sc_err > 1e-7f) return 1;
     }
 
     // 2. Test Sigmoid + Bias Top-K Router

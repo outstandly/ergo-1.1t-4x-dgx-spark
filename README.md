@@ -1,4 +1,4 @@
-# Ergo 1.1T on 4× NVIDIA DGX Spark — 80–92.6 tok/s Decode, 323k tok/s Cached Prefill & 1M Context
+# Ergo 1.1T on 4× NVIDIA DGX Spark — 90–137 tok/s Decode, 1,523 tok/s Cold Prefill & 1M Context
 
 A **complete, standalone bare-metal C++20/CUDA + direct `libibverbs` RoCEv2 distributed inference engine (`SparkEngine`)** purpose-built to run **Amazon Ergo 1.1T** (`1.1T` total / `55B` active MoE, `256` routed experts @ `2.50 bpw` EXL3 MCG + `Ergo-dspark`) at hardware-roof speed across **4× NVIDIA DGX Spark (`GB10`, `sm_121`)** nodes.
 
@@ -15,29 +15,28 @@ A **complete, standalone bare-metal C++20/CUDA + direct `libibverbs` RoCEv2 dist
 
 | Workload | Prompt Context | Throughput | Speculative Acceptance | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **Decode — Multi-method code refactoring** | 21.2K | **86.4 – 92.6 tok/s** | 18.3 – 20.0 tok/blk | 640-token TypeScript module evolution (`7.35 s` wall) |
+| **Decode — Code copy-edit / refactor (`PLD-64`)** | 444 – 2.5K | **123.2 – 137.2 tok/s** | 35.4 – 40.3 tok/blk | Exact lossless code edits (`157–195 tok/s` peak blocks, `90.6 tok/s` e2e incl. 2.5K cold prefill) |
+| **Decode — Multi-method code refactoring** | 21.2K | **86.4 – 92.6 tok/s** | 18.3 – 20.0 tok/blk | 640-token TypeScript module evolution |
 | **Decode — In-place multi-module file edit** | 20.6K | **75.8 – 81.4 tok/s** | 15.8 – 17.9 tok/blk | 768-token full-module edit adding fields & filters |
-| **Decode — Iterative edit (57% brand-new methods)** | 20.6K | **76.7 – 79.4 tok/s** | 15.8 – 16.3 tok/blk | 4 new methods + refactored index class (512 tok) |
 | **Decode — Live multi-turn IDE / agent sessions** | 75K – 85K | **47.8 – 55.0 tok/s** | 9.1 – 10.7 tok/blk | Thinking **ON** (`reasoning_effort=medium`) |
-| **Decode — 100% novel C++20 systems code** | 104 | **37.8 – 42.0 tok/s** | 5.1 – 5.9 tok/blk | Lock-free MPMC ring buffer, 0% prompt overlap (`2.6×` over `T=1`) |
-| **Decode — Pure reasoning prose (`<ctrl1>..<ctrl2>`)** | 20.6K | **24.2 – 24.9 tok/s** | 2.8 – 3.1 tok/blk | Thinking **ON** (`effort=medium`, `temp=0.0` & `0.6`, 961 tok) |
+| **Decode — 100% novel C++20 systems code** | 92 – 104 | **36.4 – 42.0 tok/s** | 5.1 – 5.9 tok/blk | Lock-free SPSC/MPMC ring buffer, 0% prompt overlap (`2.5×` over `T=1`) |
+| **Decode — Thinking-ON bugfix (`<ctrl1>..<ctrl2>`)** | 218 – 20.6K | **24.9 – 34.4 tok/s** | 3.1 – 4.6 tok/blk | Thinking **ON** (`effort=medium/high`, `temp=0.0` & `0.6`) |
 | **Prefill — LCP prefix-cached multi-turn** | 20.6K – 83.6K | **302,129 – 323,069 tok/s** | — | **`0.258 s` TTFT** on an 83,630-token prompt |
-| **Prefill — Cold long prompt (`--chunk 8192`)** | 20.5K | **1,175 – 1,178 tok/s** | — | Full cold KV materialization + 5-tap drafter ingestion |
-| **Prefill — Cold short prompt** | 104 – 1K | **1,544 – 1,561 tok/s** | — | Single-pass zero-sync GPU MoE prefill |
-| **Max Context & Preallocated KV Cache** | **1,048,576 (`1M`)** | **9.09 GiB / Spark** | — | + `128K` (+ `4K` sink) drafter ring, **6.6–9.6 GiB free RAM/Spark** |
+| **Prefill — Cold 8K chunk (`--chunk 8192`)** | 8K – 15K | **1,468 – 1,523 tok/s** | — | **+25–27% faster cold prefill** via fused `m16n8k32` FP8 EXL3 + 8-subchunk pipelined RoCEv2 (`95%` of 100 GbE line rate) |
+| **Max Context & Preallocated KV Cache** | **1,048,576 (`1M`)** | **9.09 GiB / Spark** | — | + `128K` (+ `4K` sink) drafter ring, **6.4–9.4 GiB free RAM/Spark** |
 
 ### Single-Pass 64-Layer Hardware X-Ray (`[prof]` on GB10)
 
 | Forward Shape | Total (`64` layers) | `attn_gemm` | `flash` | `attn_roce` | `router` | `exl3 + shared` | `moe_roce` | `norms` | `lm_head` |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`T = 1`** (single-token roof: `15.2 tok/s`) | **65.67 ms** | 14.0 ms | 1.5 ms | 1.6 ms | 1.9 ms | 25.4 ms | 13.4 ms | 2.2 ms | 2.4 ms |
-| **`T = 5`** (speculative verify) | **99.88 ms** | 13.9 ms | 1.7 ms | 2.2 ms | 3.8 ms | 54.7 ms | 18.3 ms | 2.0 ms | 2.4 ms |
-| **`T = 9`** (speculative tree verify) | **127.26 ms** | 14.2 ms | 1.9 ms | 3.9 ms | 4.1 ms | 76.8 ms | 20.8 ms | 2.1 ms | 2.4 ms |
-| **`T = 8192`** (prefill chunk, `1,217 tok/s` kernel) | **6,732.8 ms** | 569.6 ms | 199.7 ms | 781.1 ms | 63.5 ms | 3,210.5 ms | 1,335.2 ms | 482.5 ms | — |
+| **`T = 5`** (speculative verify) | **105.04 ms** | 14.1 ms | 2.9 ms | 3.6 ms | 4.0 ms | 54.8 ms | 20.2 ms | 2.2 ms | 2.4 ms |
+| **`T = 9`** (speculative tree verify) | **123.31 ms** | 14.1 ms | 3.2 ms | 2.7 ms | 4.2 ms | 65.4 ms | 27.9 ms | 2.3 ms | 2.5 ms |
+| **`T = 8192`** (cold prefill chunk, **`1,523 tok/s`**) | **5,378.0 ms** | 395.6 ms | 199.3 ms | 603.9 ms | 66.4 ms | 2,565.1 ms | 985.8 ms | 482.0 ms | — |
 
-Standalone EXL3 MCG kernel microbenchmarks (`./build/test_exl3` on a single GB10):
-- **Small-M decode (`M = 1`):** `208.3 GB/s` effective (`2 bpw` `[8192 -> 4096]`), `324.1 GB/s` effective decompressed (`3 bpw` `[4096 -> 8192]`, ~97% of physical LPDDR5X roof).
-- **Grouped prefill (`M = 64..128`):** **`33.0 – 50.8 TFLOPS`** (`2 bpw`) and **`45.9 – 50.6 TFLOPS`** (`3 bpw`), `cos = 0.999999`.
+Standalone EXL3 MCG kernel microbenchmarks (`./build/test_exl3` & FP8 MMA benchmarks on a single GB10):
+- **Small-M decode (`M = 1`):** `201.6 GB/s` effective (`2 bpw` `[8192 -> 4096]`), `324.8 GB/s` effective decompressed (`3 bpw` `[4096 -> 8192]`, ~97% of physical LPDDR5X roof).
+- **Fused FP8 `m16n8k32` grouped prefill (`BM=128/64, KT=64`):** **`102 – 128.6 TFLOPS`** (`2 bpw`) and **`95 – 117.3 TFLOPS`** (`3 bpw`) with zero unpack DRAM (`cos = 0.99831`, `BM=64 vs BM=128 max_diff = 0.000e+00`).
 
 ---
 
@@ -138,25 +137,24 @@ Live endpoints exposed on Rank 0:
 ## Key Architecture & Optimizations
 
 ### 1. Register-Level EXL3 MCG Tensor Core Kernels (`src/kernels/exl3_mcg.cu`)
-- **Direct register codebook decode:** Unpacks 2-bit and 3-bit MCG (Multiplicative Congruential Generator) trellis words directly into `mma.sync.aligned.m16n8k16` FP16 fragments with fused block-128 Fast Walsh-Hadamard Transforms (`FWHT-128`) and `suh`/`svh` sign flips.
-- **Self-resetting atomic `Split-K=4` decode (`up_proj`):** Splits active local experts across the K dimension with L2-resident partial accumulation and self-zeroing atomic completion counters (`0` `cudaMemsetAsync` launches per layer).
-- **Zero-sync 100% GPU-driven MoE routing & `BM=64` prefill:** GPU counting-sort task/tile builders (`1.5–5 µs`, `0` host syncs across all 63 MoE layers) feed a dual-tile-prefetched `__launch_bounds__(128, 4)` `BM=64` grouped prefill kernel.
-- **Single-pass 128-bit `uint4` register-resident expert RMSNorm (`src/kernels/ergo_ops.cu`):** Compacts active local EP4 routes per token and norms + weight-sums up to 4 local experts in a single DRAM read across all 8 warps (`eliminating 16.9 GB of redundant DRAM reads per 8K prefill chunk`, `max_err = 0.000e+00`).
+- **Fused Blackwell FP8 `m16n8k32` Prefill (`BM=128` + `BM=64`, `KT=64`):** Unpacks 2-bit and 3-bit MCG trellis words directly into FP8 `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` fragments using a zero-`HMUL2` `0x4B604B60` (`×16` exponent-shift) codebook decode, hardware `ldmatrix.x4` shared-memory loads, software-pipelined double-buffered `s_a`, and compile-time unrolled fused `FWHT-128 + ReLU²` epilogues — reaching **`102–128.6 TFLOPS`** with zero unpack DRAM and zero host syncs. Hybrid `BM=128` (`m >= 65`) + `BM=64` (`m <= 64`, 80 regs, 3 CTAs/SM) eliminates partial-tile waste.
+- **Direct FP16 `m16n8k16` & Self-Resetting Atomic `Split-K=4` Decode (`up_proj`):** Splits active local experts across the K dimension with L2-resident partial accumulation and self-zeroing atomic completion counters (`0` `cudaMemsetAsync` launches per layer, ~97% of 273 GB/s LPDDR5X peak).
+- **Zero-Spill Fused Norms & Direct BF16-Out FP8 GEMMs (`src/kernels/ergo_ops.cu`, `src/models/ergo_model.cu`):** Fuses `spherical_residual_norm_ab` directly into per-row FP8 activations (skipping dead BF16 writes on post-FFN norms), fuses `dequant_bf16 + ReLU² + per-row FP8 quant` on `shared_up`/`dense_up`, and runs compile-time-unrolled `uint4` register-resident `expert_rmsnorm_weighted_sum` (`0 bytes stack frame`, `max_err = 0.000e+00`).
 
 ### 2. Direct `libibverbs` Zero-Copy RoCEv2 Communicator (`src/comm/roce_comm.cu`)
 - **Unified-memory zero-copy RDMA:** Registers `cudaHostAllocMapped` memory directly with `ibv_reg_mr` on `GB10`'s coherent Grace-Blackwell interconnect. GPU kernels signal completion directly to the RDMA polling loop via `__threadfence_system()` + `atomicExch_system`, and NICs push `IBV_WR_RDMA_WRITE` + inline completion flags with deterministic rank-order reduction (`rank 0 + rank 1 + rank 2 + rank 3`).
-- **1-Round One-Shot Block-128 FP8 Decode Wire (`< 2 MiB`):** Compresses all decode and speculative-verify (`T <= 32`) MoE/attention payloads by `1.94×` into E4M3 + per-128-element FP32 scales in a single RDMA round.
-- **2-Phase Reduce-Scatter + AllGather Prefill Wire (`>= 2 MiB`) + Dual-Channel Overlap:** Sustains `11.6 GB/s` (`92.8 Gbps`) effective RDMA payload per link while a dedicated second RoCEv2 queue-pair channel (`comm_shared_`) overlaps shared-expert prefill AllReduce 100% behind EXL3 routed-expert compute.
+- **1-Round One-Shot Block-128 FP8 Decode Wire (`< 2 MiB`):** Compresses all decode and speculative-verify (`T <= 64`) MoE/attention payloads by `1.94×` into E4M3 + per-128-element FP32 scales in a single RDMA round.
+- **8-Subchunk Pipelined FP8 Reduce-Scatter + AllGather (`>= 16 MiB`) + Dual-Channel Overlap:** Overlaps GPU `pack(s+1)`, `reduce(s)`, and `unpack(s-1)` behind active 100 GbE RDMA transfers, hitting **`603.9 ms` (`95%` of 100 GbE line rate)** on `T=8192`, while a non-preempting dedicated second RoCEv2 channel (`comm_shared_`) overlaps shared-expert AllReduce 100% behind EXL3 compute.
 - **Zero-D2D-copy `all_gather_host`:** Reads tiny distributed argmax, beam-top3, and Gumbel-sampler summaries straight out of coherent mapped RDMA receive slots in ~30 ns (`0` `cudaMemcpyAsync` or `cudaStreamSynchronize` calls).
 
 ### 3. `1M`-Token Hybrid Exact-BF16 / Algebraic Zero-Multiply FP8 KV Cache (`src/kernels/attention.cu`, `include/spark/kv_cache.h`)
 - **Hybrid 48-local / 16-global layout:** Ergo's 48 interleaved-RoPE sliding-window layers (`window = 512`) run in **exact BF16** inside a `20,480`-token rollback ring, while the 16 NoPE global full-attention layers store K/V in **per-head-token dynamic FP8 (E4M3 + FP16 scale)** — fitting the entire `1,048,576`-token KV cache in **`9.09 GiB` per Spark** (`cos = 0.99968`).
-- **Algebraic Zero-Multiply FP8 FlashDecoding:** Factors per-token K scales out of the `mma.m16n8k16` inner loop into the online-softmax tile rescale (`3.2×` faster at `69K+` context), paired with a minimum 4-warp (`128`-thread), up-to-64-split GQA-8 shared-KV kernel across all context lengths (`eff_kv >= 1`).
+- **Algebraic Zero-Multiply FP8 FlashDecoding (`T <= 64` verify):** Factors per-token K scales out of the `mma.m16n8k16` inner loop into the online-softmax tile rescale (`3.2×` faster at `69K+` context), paired with a minimum 4-warp (`128`-thread), up-to-64-split GQA-8 shared-KV kernel across all context lengths (`eff_kv >= 1`).
 
-### 4. Lossless Hybrid Speculative Engine: `Ergo-dspark` Micro-Tree + `Chain-16` + Divergence-Aware `PLD-16/32` (`src/models/ergo_dspark.cu`, `src/models/ergo_model.cu`)
-- **W8A8 FP8 `Ergo-dspark` (`~8.1 ms`):** Taps target FP32 hidden states at layers `{1, 16, 31, 46, 61}` into a `128K` (+ `4K` pinned BOS/system-prompt sink) context ring, runs one parallel 5-layer pass on `[anchor, MASK × 7]`, and expands high-ROI early branches via an L2-resident `17 MB` FP8 `markov_w2` head.
-- **Selective Block-2 Neural Self-Chaining (`Chain-16`):** When an unbranched 8-step draft spine finishes with high cumulative confidence (`>= 0.34`), `extend_tree_chain2` runs a second unmasked pass (computing `lm_head` only on the 8 tail rows) to verify up to `16` novel tokens inside the **same `M_pad = 16`** target Tensor Core pass.
-- **Divergence-Aware `PLD-16 / PLD-32` (`0.00 ms` propose):** High-precision 8-gram cold entry (`0` false triggers on prose or novel code) transitions into 6-gram streak lookup. When codebase occurrences diverge within `< 14` tokens (e.g. `_29` vs `_30` vs `_Master`), it stays inside fast `M_pad = 16` with a grafted alternative branch; on invariant stretches after a full block hit, it expands to **`32` tokens/pass** (`100%` `M_pad = 32` utilization, `140–155+ tok/s` burst).
+### 4. Lossless Hybrid Speculative Engine: `Ergo-dspark` Micro-Tree + `Chain-16` + Adaptive `PLD-16/32/64` (`src/models/ergo_dspark.cu`, `src/models/ergo_model.cu`)
+- **W8A8 FP8 `Ergo-dspark` (`~7.6 ms`):** Fused RMSNorm+FP8 quant and direct BF16-out FP8 GEMMs cut drafter latency by `-1.5 ms/block` while tapping target FP32 hidden states at layers `{1, 16, 31, 46, 61}` into a `128K` (+ `4K` sink) context ring.
+- **Selective Block-2 Neural Self-Chaining (`Chain-16`):** When an unbranched 8-step draft spine finishes with high cumulative confidence, `extend_tree_chain2` runs a second unmasked pass to verify up to `16` novel tokens inside the **same `M_pad = 16`** target Tensor Core pass.
+- **Adaptive Divergence-Aware `PLD-16 / 32 / 64` (`0.00 ms` propose):** High-precision 8-gram cold entry transitions into 6-gram streak lookup and scales **`16 → 32 → 64` tokens/pass** on verified full hits (amortizing EP4 expert DRAM loads across up to 64 tokens -> **`123–137 tok/s` sustained, `157–195 tok/s` peak blocks**!), while guarding short matches and early divergences inside fast `M_pad = 16` with alt-branch grafting.
 - **`5 µs` In-Place Tree Compaction & Distributed GPU Sampler:** Winning non-spine tree paths compact all 64 KV layers and 5 tap buffers in-place on the GPU in `5 µs`, verified by a `0.08 ms` lockstep multi-row Gumbel-Max / Top-K / Top-P GPU sampler.
 - **Instant LCP Prefix Rollback & Protected Snapshots:** Automatically rewinds stripped `<ctrl1>..<ctrl2>` thinking blocks from prior turns in `0.00 ms`, and protects active `1K–128K` conversations in 2D-copied GPU snapshots whenever background client title/summary requests arrive.
 

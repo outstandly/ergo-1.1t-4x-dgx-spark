@@ -34,6 +34,18 @@ __device__ __forceinline__ float block_sum_256(float v, float* s_red, int warp, 
     return tot;
 }
 
+__device__ __forceinline__ float block_max_256(float v, float* s_red, int warp, int lane) {
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    if (lane == 0) s_red[warp] = v;
+    __syncthreads();
+    float m = (lane < 8) ? s_red[lane] : 0.0f;
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+    __syncthreads();
+    return m;
+}
+
 // Numerically stable Ergo spherical residual gate:
 //   alpha = sigmoid(s) = 1 / (1 + exp(-s))
 //   beta  = sqrt(1 - alpha^2)  [computed stably for large s via exp(-s)]
@@ -125,15 +137,27 @@ __global__ __launch_bounds__(256) void spherical_residual_norm_ab_k(
     const float* __restrict__ shared_scale,
     float* __restrict__ res_out,
     __nv_bfloat16* __restrict__ next_out,
-    int hidden_size, float eps) {
+    int num_tokens, int hidden_size, float eps,
+    __nv_fp8_e4m3* __restrict__ next_fp8,
+    float* __restrict__ next_fp8_scale) {
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
+    if (tok >= num_tokens) {
+        if (next_fp8 != nullptr) {
+            uint32_t* fdst = reinterpret_cast<uint32_t*>(next_fp8 + static_cast<size_t>(tok) * hidden_size);
+            const int vec_n = hidden_size >> 2;
+            for (int vi = tid; vi < vec_n; vi += 256) fdst[vi] = 0u;
+            if (tid == 0) next_fp8_scale[tok] = 0.0f;
+        }
+        return;
+    }
     const int warp = tid >> 5;
     const int lane = tid & 31;
     __shared__ float s_red[8];
 
     const bool has_shared = (shared_bf16 != nullptr);
-    const bool write_next = (next_w != nullptr && next_out != nullptr);
+    const bool do_next = (next_w != nullptr && (next_out != nullptr || next_fp8 != nullptr));
+    const bool write_bf16 = (next_out != nullptr);
     const float inv_h = __fdiv_rn(1.0f, static_cast<float>(hidden_size));
     const int vec_n = hidden_size >> 2;  // number of float4 / uint2 (4 elems each!)
 
@@ -141,13 +165,13 @@ __global__ __launch_bounds__(256) void spherical_residual_norm_ab_k(
     const float4* ri_v = reinterpret_cast<const float4*>(res_in + static_cast<size_t>(tok) * hidden_size);
     float4* ro_v = reinterpret_cast<float4*>(res_out + static_cast<size_t>(tok) * hidden_size);
     const uint2* sh_v = has_shared ? reinterpret_cast<const uint2*>(shared_bf16 + static_cast<size_t>(tok) * hidden_size) : nullptr;
-    uint2* nxt_v = write_next ? reinterpret_cast<uint2*>(next_out + static_cast<size_t>(tok) * hidden_size) : nullptr;
+    uint2* nxt_v = write_bf16 ? reinterpret_cast<uint2*>(next_out + static_cast<size_t>(tok) * hidden_size) : nullptr;
 
     const float4* pw_v = reinterpret_cast<const float4*>(post_w);
     const float4* aw_v = reinterpret_cast<const float4*>(alpha_w);
     const float4* bw_v = reinterpret_cast<const float4*>(beta_w);
     const float4* sw_v = has_shared ? reinterpret_cast<const float4*>(shared_scale) : nullptr;
-    const float4* nw_v = write_next ? reinterpret_cast<const float4*>(next_w) : nullptr;
+    const float4* nw_v = do_next ? reinterpret_cast<const float4*>(next_w) : nullptr;
 
     // 8192 / 4 = 2048 vecs -> 2048 / 256 = 8 float4s per thread (compile-time unrolled -> ZERO local-mem spill!)
     if (hidden_size == 8192) {
@@ -209,9 +233,10 @@ __global__ __launch_bounds__(256) void spherical_residual_norm_ab_k(
             sum_r += res.x * res.x + res.y * res.y + res.z * res.z + res.w * res.w;
         }
 
-        if (write_next) {
+        if (do_next) {
             float tot_r = block_sum_256(sum_r, s_red, warp, lane);
             float inv_rms_r = __fdiv_rn(1.0f, __fsqrt_rn(tot_r * inv_h + eps));
+            float amax = 1e-12f;
 #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 const int vi = tid + c * 256;
@@ -219,24 +244,42 @@ __global__ __launch_bounds__(256) void spherical_residual_norm_ab_k(
                 float4 r = reg[c];
                 __nv_bfloat162 o0 = __floats2bfloat162_rn(r.x * inv_rms_r * nw.x, r.y * inv_rms_r * nw.y);
                 __nv_bfloat162 o1 = __floats2bfloat162_rn(r.z * inv_rms_r * nw.z, r.w * inv_rms_r * nw.w);
-                uint2 ou{*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)};
-                nxt_v[vi] = ou;
+                if (write_bf16) {
+                    uint2 ou{*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)};
+                    nxt_v[vi] = ou;
+                }
+                if (next_fp8 != nullptr) {
+                    float2 f0 = __bfloat1622float2(o0);
+                    float2 f1 = __bfloat1622float2(o1);
+                    reg[c] = make_float4(f0.x, f0.y, f1.x, f1.y);
+                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+                }
+            }
+            if (next_fp8 != nullptr) {
+                float blk_max = fmaxf(block_max_256(amax, s_red, warp, lane), 1e-12f);
+                float inv = 448.0f / blk_max;
+                if (tid == 0) next_fp8_scale[tok] = blk_max * (1.0f / 448.0f);
+                uint32_t* fdst = reinterpret_cast<uint32_t*>(next_fp8 + static_cast<size_t>(tok) * 8192);
+#pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int vi = tid + c * 256;
+                    float4 fv = reg[c];
+                    __nv_fp8x4_e4m3 q(make_float4(fv.x * inv, fv.y * inv, fv.z * inv, fv.w * inv));
+                    fdst[vi] = *reinterpret_cast<const uint32_t*>(&q);
+                }
             }
         }
         return;
     }
 
-    float4 reg[8];
-    int c = 0;
+    // General hidden_size fallback (streaming 2-pass -> ZERO local-memory stack frame!)
     float inv_rms_s = 0.0f;
-
     if (has_shared) {
         float sum_s = 0.0f;
         for (int vi = tid; vi < vec_n; vi += 256) {
             uint2 u = sh_v[vi];
             float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
             float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-            reg[c++] = make_float4(a.x, a.y, b.x, b.y);
             sum_s += a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y;
         }
         float tot_s = block_sum_256(sum_s, s_red, warp, lane);
@@ -244,55 +287,89 @@ __global__ __launch_bounds__(256) void spherical_residual_norm_ab_k(
     }
 
     float sum_b = 0.0f;
-    c = 0;
     for (int vi = tid; vi < vec_n; vi += 256) {
         uint2 u = b_v[vi];
         float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
         float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
         float4 bv = make_float4(a.x, a.y, b.x, b.y);
         if (has_shared) {
+            uint2 su = sh_v[vi];
+            float2 sa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.x));
+            float2 sb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
             float4 sw = __ldg(sw_v + vi);
-            float4 sv = reg[c];
-            bv.x = round_bf16_f32(bv.x + round_bf16_f32(sv.x * inv_rms_s * sw.x));
-            bv.y = round_bf16_f32(bv.y + round_bf16_f32(sv.y * inv_rms_s * sw.y));
-            bv.z = round_bf16_f32(bv.z + round_bf16_f32(sv.z * inv_rms_s * sw.z));
-            bv.w = round_bf16_f32(bv.w + round_bf16_f32(sv.w * inv_rms_s * sw.w));
+            bv.x = round_bf16_f32(bv.x + round_bf16_f32(sa.x * inv_rms_s * sw.x));
+            bv.y = round_bf16_f32(bv.y + round_bf16_f32(sa.y * inv_rms_s * sw.y));
+            bv.z = round_bf16_f32(bv.z + round_bf16_f32(sb.x * inv_rms_s * sw.z));
+            bv.w = round_bf16_f32(bv.w + round_bf16_f32(sb.y * inv_rms_s * sw.w));
         }
-        reg[c++] = bv;
         sum_b += bv.x * bv.x + bv.y * bv.y + bv.z * bv.z + bv.w * bv.w;
     }
     float tot_b = block_sum_256(sum_b, s_red, warp, lane);
     float inv_rms_b = __fdiv_rn(1.0f, __fsqrt_rn(tot_b * inv_h + eps));
 
     float sum_r = 0.0f;
-    c = 0;
     for (int vi = tid; vi < vec_n; vi += 256) {
+        uint2 u = b_v[vi];
+        float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        float4 bv = make_float4(a.x, a.y, b.x, b.y);
+        if (has_shared) {
+            uint2 su = sh_v[vi];
+            float2 sa = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.x));
+            float2 sb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&su.y));
+            float4 sw = __ldg(sw_v + vi);
+            bv.x = round_bf16_f32(bv.x + round_bf16_f32(sa.x * inv_rms_s * sw.x));
+            bv.y = round_bf16_f32(bv.y + round_bf16_f32(sa.y * inv_rms_s * sw.y));
+            bv.z = round_bf16_f32(bv.z + round_bf16_f32(sb.x * inv_rms_s * sw.z));
+            bv.w = round_bf16_f32(bv.w + round_bf16_f32(sb.y * inv_rms_s * sw.w));
+        }
         float4 pw = __ldg(pw_v + vi);
         float4 al = __ldg(aw_v + vi);
         float4 be = __ldg(bw_v + vi);
         float4 ri = ri_v[vi];
-        float4 bv = reg[c];
         float4 res;
         res.x = al.x * (bv.x * inv_rms_b * pw.x) + be.x * ri.x;
         res.y = al.y * (bv.y * inv_rms_b * pw.y) + be.y * ri.y;
         res.z = al.z * (bv.z * inv_rms_b * pw.z) + be.z * ri.z;
         res.w = al.w * (bv.w * inv_rms_b * pw.w) + be.w * ri.w;
         ro_v[vi] = res;
-        reg[c++] = res;
         sum_r += res.x * res.x + res.y * res.y + res.z * res.z + res.w * res.w;
     }
 
-    if (write_next) {
+    if (do_next) {
         float tot_r = block_sum_256(sum_r, s_red, warp, lane);
         float inv_rms_r = __fdiv_rn(1.0f, __fsqrt_rn(tot_r * inv_h + eps));
-        c = 0;
+        float amax = 1e-12f;
         for (int vi = tid; vi < vec_n; vi += 256) {
             float4 nw = __ldg(nw_v + vi);
-            float4 r = reg[c++];
+            float4 r = ro_v[vi];
             __nv_bfloat162 o0 = __floats2bfloat162_rn(r.x * inv_rms_r * nw.x, r.y * inv_rms_r * nw.y);
             __nv_bfloat162 o1 = __floats2bfloat162_rn(r.z * inv_rms_r * nw.z, r.w * inv_rms_r * nw.w);
-            uint2 ou{*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)};
-            nxt_v[vi] = ou;
+            if (write_bf16) {
+                uint2 ou{*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)};
+                nxt_v[vi] = ou;
+            }
+            if (next_fp8 != nullptr) {
+                float2 f0 = __bfloat1622float2(o0);
+                float2 f1 = __bfloat1622float2(o1);
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+            }
+        }
+        if (next_fp8 != nullptr) {
+            float blk_max = fmaxf(block_max_256(amax, s_red, warp, lane), 1e-12f);
+            float inv = 448.0f / blk_max;
+            if (tid == 0) next_fp8_scale[tok] = blk_max * (1.0f / 448.0f);
+            uint32_t* fdst = reinterpret_cast<uint32_t*>(next_fp8 + static_cast<size_t>(tok) * hidden_size);
+            for (int vi = tid; vi < vec_n; vi += 256) {
+                float4 nw = __ldg(nw_v + vi);
+                float4 r = ro_v[vi];
+                __nv_bfloat162 o0 = __floats2bfloat162_rn(r.x * inv_rms_r * nw.x, r.y * inv_rms_r * nw.y);
+                __nv_bfloat162 o1 = __floats2bfloat162_rn(r.z * inv_rms_r * nw.z, r.w * inv_rms_r * nw.w);
+                float2 f0 = __bfloat1622float2(o0);
+                float2 f1 = __bfloat1622float2(o1);
+                __nv_fp8x4_e4m3 q(make_float4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv));
+                fdst[vi] = *reinterpret_cast<const uint32_t*>(&q);
+            }
         }
     }
 }
@@ -689,7 +766,7 @@ __global__ __launch_bounds__(32) void sigmoid_topk_router_split12_k(
     }
 }
 
-// Zero-sync 100% GPU-driven MoE task builder for decode / spec-verify (T <= 16, num_local_experts <= 64):
+// Zero-sync 100% GPU-driven MoE task builder for decode / spec-verify (T <= 64, num_local_experts <= 64):
 // Deterministic (t, s) ordering identical to host counting sort, ~1.5 us, ZERO atomics, ZERO host sync!
 __global__ __launch_bounds__(256) void build_moe_tasks_gpu_k(
     const int32_t* __restrict__ top_ids,
@@ -702,21 +779,19 @@ __global__ __launch_bounds__(256) void build_moe_tasks_gpu_k(
     const int tid = threadIdx.x;
     const int total_routes = T * top_k;
 
-    __shared__ int32_t s_le[256];
+    __shared__ int32_t s_le[512];
     __shared__ int32_t s_counts[64];
     __shared__ int32_t s_offsets[64];
     __shared__ int32_t s_compact_idx[64];
     __shared__ int32_t s_total_pairs;
     __shared__ int32_t s_num_active;
-    __shared__ int32_t s_gtoks[256];
-    __shared__ int32_t s_gslots[256];
-    __shared__ int32_t s_ptask[256];
+    __shared__ int32_t s_gtoks[512];
+    __shared__ int32_t s_gslots[512];
+    __shared__ int32_t s_ptask[512];
 
-    if (tid < total_routes) {
-        int le = top_ids[tid] - expert_start;
-        s_le[tid] = (static_cast<unsigned>(le) < static_cast<unsigned>(num_local_experts)) ? le : -1;
-    } else {
-        s_le[tid] = -1;
+    for (int i = tid; i < total_routes; i += 256) {
+        int le = top_ids[i] - expert_start;
+        s_le[i] = (static_cast<unsigned>(le) < static_cast<unsigned>(num_local_experts)) ? le : -1;
     }
     __syncthreads();
 
@@ -780,15 +855,15 @@ __global__ __launch_bounds__(256) void build_moe_tasks_gpu_k(
     __syncthreads();
 
     const int total_pairs = s_total_pairs;
-    if (tid < total_routes) {
-        if (tid < total_pairs) {
-            out_gtoks[tid] = s_gtoks[tid];
-            out_gslots[tid] = s_gslots[tid];
-            out_ptask[tid] = s_ptask[tid];
+    for (int i = tid; i < total_routes; i += 256) {
+        if (i < total_pairs) {
+            out_gtoks[i] = s_gtoks[i];
+            out_gslots[i] = s_gslots[i];
+            out_ptask[i] = s_ptask[i];
         } else {
-            out_gtoks[tid] = 0;
-            out_gslots[tid] = 0;
-            out_ptask[tid] = -1;  // Inactive route -> 1-cycle exit in grouped_gather_rot_in_bf16_k!
+            out_gtoks[i] = 0;
+            out_gslots[i] = 0;
+            out_ptask[i] = -1;  // Inactive route -> 1-cycle exit in grouped_gather_rot_in_bf16_k!
         }
     }
 }
@@ -1060,27 +1135,29 @@ __global__ __launch_bounds__(256) void expert_rmsnorm_weighted_sum_k(
 
     const float inv_d = __fdiv_rn(1.0f, static_cast<float>(hidden_size));
 
-    // Single-pass 128-bit uint4 register-resident fast path for Ergo (hidden_size == 8192, n_loc <= 4 = 97.3% of EP4 tokens!):
-    // Uses ALL 8 warps in parallel and eliminates 16.9 GB of redundant 2nd-pass DRAM reads per 8K prefill chunk!
+    // Single-pass 128-bit uint4 compile-time-unrolled register-resident fast path (0 bytes stack frame, 0 local mem!):
     if (hidden_size == 8192 && n_loc <= 4) {
         uint4 reg_u[4][4];
         float sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (int k = 0; k < n_loc; ++k) {
-            const uint4* src4 = reinterpret_cast<const uint4*>(
-                ey + (static_cast<size_t>(row) * top_k + s_slot[k]) * 8192);
-            float lsq = 0.0f;
 #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                uint4 u = src4[tid + c * 256];
-                reg_u[k][c] = u;
-                float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-                float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-                float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
-                float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
-                lsq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
-                       f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+        for (int k = 0; k < 4; ++k) {
+            if (k < n_loc) {
+                const uint4* src4 = reinterpret_cast<const uint4*>(
+                    ey + (static_cast<size_t>(row) * top_k + s_slot[k]) * 8192);
+                float lsq = 0.0f;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    uint4 u = src4[tid + c * 256];
+                    reg_u[k][c] = u;
+                    float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                    float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                    float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+                    float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+                    lsq += f0.x * f0.x + f0.y * f0.y + f1.x * f1.x + f1.y * f1.y +
+                           f2.x * f2.x + f2.y * f2.y + f3.x * f3.x + f3.y * f3.y;
+                }
+                sq[k] = warp_sum(lsq);
             }
-            sq[k] = warp_sum(lsq);
         }
         if (lane == 0) {
 #pragma unroll
@@ -1099,26 +1176,29 @@ __global__ __launch_bounds__(256) void expert_rmsnorm_weighted_sum_k(
         for (int c = 0; c < 4; ++c) {
             const int vi4 = tid + c * 256;
             float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-            for (int k = 0; k < n_loc; ++k) {
-                const float4* nw4 = reinterpret_cast<const float4*>(
-                    local_expert_norm_w + static_cast<size_t>(s_le[k]) * 8192);
-                const float4 nw0 = __ldg(nw4 + vi4 * 2 + 0);
-                const float4 nw1 = __ldg(nw4 + vi4 * 2 + 1);
-                const uint4 u = reg_u[k][c];
-                const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-                const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
-                const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
-                const float ir = s_inv_rms[k];
-                const float sw = s_w[k];
-                acc[0] += sw * round_bf16_f32(f0.x * ir * nw0.x);
-                acc[1] += sw * round_bf16_f32(f0.y * ir * nw0.y);
-                acc[2] += sw * round_bf16_f32(f1.x * ir * nw0.z);
-                acc[3] += sw * round_bf16_f32(f1.y * ir * nw0.w);
-                acc[4] += sw * round_bf16_f32(f2.x * ir * nw1.x);
-                acc[5] += sw * round_bf16_f32(f2.y * ir * nw1.y);
-                acc[6] += sw * round_bf16_f32(f3.x * ir * nw1.z);
-                acc[7] += sw * round_bf16_f32(f3.y * ir * nw1.w);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (k < n_loc) {
+                    const float4* nw4 = reinterpret_cast<const float4*>(
+                        local_expert_norm_w + static_cast<size_t>(s_le[k]) * 8192);
+                    const float4 nw0 = __ldg(nw4 + vi4 * 2 + 0);
+                    const float4 nw1 = __ldg(nw4 + vi4 * 2 + 1);
+                    const uint4 u = reg_u[k][c];
+                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+                    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+                    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+                    const float ir = s_inv_rms[k];
+                    const float sw = s_w[k];
+                    acc[0] += sw * round_bf16_f32(f0.x * ir * nw0.x);
+                    acc[1] += sw * round_bf16_f32(f0.y * ir * nw0.y);
+                    acc[2] += sw * round_bf16_f32(f1.x * ir * nw0.z);
+                    acc[3] += sw * round_bf16_f32(f1.y * ir * nw0.w);
+                    acc[4] += sw * round_bf16_f32(f2.x * ir * nw1.x);
+                    acc[5] += sw * round_bf16_f32(f2.y * ir * nw1.y);
+                    acc[6] += sw * round_bf16_f32(f3.x * ir * nw1.z);
+                    acc[7] += sw * round_bf16_f32(f3.y * ir * nw1.w);
+                }
             }
             __nv_bfloat162 o0 = __floats2bfloat162_rn(acc[0], acc[1]);
             __nv_bfloat162 o1 = __floats2bfloat162_rn(acc[2], acc[3]);
@@ -1699,6 +1779,178 @@ __global__ __launch_bounds__(256) void quant_bf16_to_fp8_per_row_k(
     }
 }
 
+template <bool APPLY_RELU2>
+__global__ __launch_bounds__(256) void dequant_bf16_rowcol_k(
+    const __nv_bfloat16* __restrict__ c_bf16,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ col_scales,
+    __nv_bfloat16* __restrict__ out,
+    int real_rows, int cols) {
+    const int m = blockIdx.y;
+    const int col8 = (blockIdx.x * 256 + threadIdx.x) * 8;
+    if (m >= real_rows || col8 >= cols) return;
+    const float sm = row_scales[m];
+    const uint4 u = *reinterpret_cast<const uint4*>(c_bf16 + static_cast<size_t>(m) * cols + col8);
+    const float4 sw0 = *reinterpret_cast<const float4*>(col_scales + col8 + 0);
+    const float4 sw1 = *reinterpret_cast<const float4*>(col_scales + col8 + 4);
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.w));
+    auto act = [](float v) {
+        if constexpr (APPLY_RELU2) {
+            float r = __bfloat162float(__float2bfloat16_rn(v));
+            r = (r > 0.0f) ? r : 0.0f;
+            return r * r;
+        } else {
+            return v;
+        }
+    };
+    __nv_bfloat162 o0 = __floats2bfloat162_rn(act(f0.x * sm * sw0.x), act(f0.y * sm * sw0.y));
+    __nv_bfloat162 o1 = __floats2bfloat162_rn(act(f1.x * sm * sw0.z), act(f1.y * sm * sw0.w));
+    __nv_bfloat162 o2 = __floats2bfloat162_rn(act(f2.x * sm * sw1.x), act(f2.y * sm * sw1.y));
+    __nv_bfloat162 o3 = __floats2bfloat162_rn(act(f3.x * sm * sw1.z), act(f3.y * sm * sw1.w));
+    *reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * cols + col8) = {
+        *reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1),
+        *reinterpret_cast<const uint32_t*>(&o2), *reinterpret_cast<const uint32_t*>(&o3)};
+}
+
+// Fused BF16-intermediate FP8 dequant + exact BF16 ReLU^2 + per-row FP8 E4M3 quant (0 stack frame, 0 intermediate DRAM!)
+__global__ __launch_bounds__(256) void dequant_bf16_relu2_quant_fp8_k(
+    const __nv_bfloat16* __restrict__ c_bf16,
+    const float* __restrict__ in_row_scales,
+    const float* __restrict__ col_scales,
+    __nv_fp8_e4m3* __restrict__ out_fp8,
+    float* __restrict__ out_row_scales,
+    int real_rows, int cols) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int vec_n = cols >> 2;  // 4 elems/step
+    uint32_t* dst4 = reinterpret_cast<uint32_t*>(out_fp8 + static_cast<size_t>(m) * cols);
+
+    if (m >= real_rows) {
+        for (int vi = tid; vi < vec_n; vi += 256) dst4[vi] = 0u;
+        if (tid == 0) out_row_scales[m] = 0.0f;
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    __shared__ float s_red[8];
+    const float sm = in_row_scales[m];
+    const uint2* src2 = reinterpret_cast<const uint2*>(c_bf16 + static_cast<size_t>(m) * cols);
+    const float4* cw4 = reinterpret_cast<const float4*>(col_scales);
+
+    auto act_bf16 = [](float v) -> float {
+        float r = __bfloat162float(__float2bfloat16_rn(v));
+        r = (r > 0.0f) ? r : 0.0f;
+        return __bfloat162float(__float2bfloat16_rn(r * r));
+    };
+
+    if (cols == 2048) {
+        float4 reg[2];
+        float amax = 1e-12f;
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int vi = tid + c * 256;
+            const uint2 u = src2[vi];
+            const float4 cw = __ldg(cw4 + vi);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            const float r0 = act_bf16(f0.x * sm * cw.x);
+            const float r1 = act_bf16(f0.y * sm * cw.y);
+            const float r2 = act_bf16(f1.x * sm * cw.z);
+            const float r3 = act_bf16(f1.y * sm * cw.w);
+            reg[c] = make_float4(r0, r1, r2, r3);
+            amax = fmaxf(amax, fmaxf(fmaxf(r0, r1), fmaxf(r2, r3)));
+        }
+        const float blk_max = fmaxf(block_max_256(amax, s_red, warp, lane), 1e-12f);
+        const float inv = 448.0f / blk_max;
+        if (tid == 0) out_row_scales[m] = blk_max * (1.0f / 448.0f);
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const int vi = tid + c * 256;
+            __nv_fp8x4_e4m3 q(make_float4(reg[c].x * inv, reg[c].y * inv, reg[c].z * inv, reg[c].w * inv));
+            dst4[vi] = *reinterpret_cast<const uint32_t*>(&q);
+        }
+        return;
+    }
+
+    if (cols == 8192) {
+        float4 reg[8];
+        float amax = 1e-12f;
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int vi = tid + c * 256;
+            const uint2 u = src2[vi];
+            const float4 cw = __ldg(cw4 + vi);
+            const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+            const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+            const float r0 = act_bf16(f0.x * sm * cw.x);
+            const float r1 = act_bf16(f0.y * sm * cw.y);
+            const float r2 = act_bf16(f1.x * sm * cw.z);
+            const float r3 = act_bf16(f1.y * sm * cw.w);
+            reg[c] = make_float4(r0, r1, r2, r3);
+            amax = fmaxf(amax, fmaxf(fmaxf(r0, r1), fmaxf(r2, r3)));
+        }
+        const float blk_max = fmaxf(block_max_256(amax, s_red, warp, lane), 1e-12f);
+        const float inv = 448.0f / blk_max;
+        if (tid == 0) out_row_scales[m] = blk_max * (1.0f / 448.0f);
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int vi = tid + c * 256;
+            __nv_fp8x4_e4m3 q(make_float4(reg[c].x * inv, reg[c].y * inv, reg[c].z * inv, reg[c].w * inv));
+            dst4[vi] = *reinterpret_cast<const uint32_t*>(&q);
+        }
+        return;
+    }
+
+    float amax = 1e-12f;
+    for (int vi = tid; vi < vec_n; vi += 256) {
+        const uint2 u = src2[vi];
+        const float4 cw = __ldg(cw4 + vi);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        const float r0 = act_bf16(f0.x * sm * cw.x);
+        const float r1 = act_bf16(f0.y * sm * cw.y);
+        const float r2 = act_bf16(f1.x * sm * cw.z);
+        const float r3 = act_bf16(f1.y * sm * cw.w);
+        amax = fmaxf(amax, fmaxf(fmaxf(r0, r1), fmaxf(r2, r3)));
+    }
+    const float blk_max = fmaxf(block_max_256(amax, s_red, warp, lane), 1e-12f);
+    const float inv = 448.0f / blk_max;
+    if (tid == 0) out_row_scales[m] = blk_max * (1.0f / 448.0f);
+    for (int vi = tid; vi < vec_n; vi += 256) {
+        const uint2 u = src2[vi];
+        const float4 cw = __ldg(cw4 + vi);
+        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+        __nv_fp8x4_e4m3 q(make_float4(
+            act_bf16(f0.x * sm * cw.x) * inv,
+            act_bf16(f0.y * sm * cw.y) * inv,
+            act_bf16(f1.x * sm * cw.z) * inv,
+            act_bf16(f1.y * sm * cw.w) * inv));
+        dst4[vi] = *reinterpret_cast<const uint32_t*>(&q);
+    }
+}
+
+__global__ __launch_bounds__(256) void f32_to_bf16_vec_k(
+    const float* __restrict__ src, __nv_bfloat16* __restrict__ dst, size_t count) {
+    const size_t vec_n = count >> 2;
+    const float4* sv = reinterpret_cast<const float4*>(src);
+    uint2* dv = reinterpret_cast<uint2*>(dst);
+    const size_t step = static_cast<size_t>(gridDim.x) * 256;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < vec_n; i += step) {
+        float4 f = sv[i];
+        __nv_bfloat162 o0 = __floats2bfloat162_rn(f.x, f.y);
+        __nv_bfloat162 o1 = __floats2bfloat162_rn(f.z, f.w);
+        dv[i] = {*reinterpret_cast<const uint32_t*>(&o0), *reinterpret_cast<const uint32_t*>(&o1)};
+    }
+    for (size_t i = (vec_n << 2) + static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < count; i += step) {
+        dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
 template <bool OUT_FP32>
 __global__ __launch_bounds__(256) void dequant_f32_rowcol_k(
     const float* __restrict__ c_f32,
@@ -1816,10 +2068,13 @@ void ergo_spherical_residual_norm_ab(const __nv_bfloat16* branch_bf16, const flo
                                      const float* next_w, const __nv_bfloat16* shared_bf16,
                                      const float* shared_scale, float* residual_out,
                                      __nv_bfloat16* next_out_bf16, int num_tokens, int hidden_size,
-                                     float eps, cudaStream_t stream) {
-    spherical_residual_norm_ab_k<<<num_tokens, 256, 0, stream>>>(
+                                     float eps, cudaStream_t stream,
+                                     void* next_out_fp8, float* next_out_fp8_scale, int fp8_padded_rows) {
+    const int grid = (next_out_fp8 != nullptr && fp8_padded_rows > num_tokens) ? fp8_padded_rows : num_tokens;
+    spherical_residual_norm_ab_k<<<grid, 256, 0, stream>>>(
         branch_bf16, residual_in, post_w, alpha_w, beta_w, next_w, shared_bf16, shared_scale,
-        residual_out, next_out_bf16, hidden_size, eps);
+        residual_out, next_out_bf16, num_tokens, hidden_size, eps,
+        static_cast<__nv_fp8_e4m3*>(next_out_fp8), next_out_fp8_scale);
     SPARK_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2020,6 +2275,33 @@ void ergo_dequant_f32_rowcol(const float* c_f32, const float* row_scales, const 
     } else {
         dequant_f32_rowcol_k<false><<<grid, 256, 0, stream>>>(c_f32, row_scales, col_scales, out, real_rows, cols);
     }
+    SPARK_CUDA_CHECK(cudaGetLastError());
+}
+
+void ergo_dequant_bf16_rowcol(const __nv_bfloat16* c_bf16, const float* row_scales, const float* col_scales,
+                              __nv_bfloat16* out_bf16, int real_rows, int cols, bool apply_relu2, cudaStream_t stream) {
+    dim3 grid(((cols / 8) + 255) / 256, real_rows);
+    if (apply_relu2) {
+        dequant_bf16_rowcol_k<true><<<grid, 256, 0, stream>>>(c_bf16, row_scales, col_scales, out_bf16, real_rows, cols);
+    } else {
+        dequant_bf16_rowcol_k<false><<<grid, 256, 0, stream>>>(c_bf16, row_scales, col_scales, out_bf16, real_rows, cols);
+    }
+    SPARK_CUDA_CHECK(cudaGetLastError());
+}
+
+void ergo_dequant_bf16_relu2_quant_fp8(const __nv_bfloat16* c_bf16, const float* in_row_scales,
+                                       const float* col_scales, void* out_fp8, float* out_row_scales,
+                                       int real_rows, int padded_rows, int cols, cudaStream_t stream) {
+    dequant_bf16_relu2_quant_fp8_k<<<padded_rows, 256, 0, stream>>>(
+        c_bf16, in_row_scales, col_scales, static_cast<__nv_fp8_e4m3*>(out_fp8), out_row_scales, real_rows, cols);
+    SPARK_CUDA_CHECK(cudaGetLastError());
+}
+
+void ergo_f32_to_bf16(const float* src, __nv_bfloat16* dst, size_t count, cudaStream_t stream) {
+    if (count == 0) return;
+    size_t vecs = (count + 3) >> 2;
+    int blocks = static_cast<int>(std::max<size_t>(1, std::min<size_t>((vecs + 255) / 256, 4096)));
+    f32_to_bf16_vec_k<<<blocks, 256, 0, stream>>>(src, dst, count);
     SPARK_CUDA_CHECK(cudaGetLastError());
 }
 
