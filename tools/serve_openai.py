@@ -129,18 +129,19 @@ def resolve_reasoning_config(req: dict, max_tokens: int) -> tuple[bool, str, int
     if explicit_budget is not None:
         budget = max(16, int(explicit_budget))
     else:
+        reserve_out = min(6144, max(64, max_tokens // 3))
         level_budgets = {
             "minimal": 64,
-            "low": 160,
-            "medium": 512,
-            "high": max(2048, max_tokens - 256),
-            "xhigh": max(4096, max_tokens - 192),
-            "max": max(8192, max_tokens - 128),
+            "low": 256,
+            "medium": min(4096, max(512, max_tokens // 4)),
+            "high": min(8192, max(2048, max_tokens - reserve_out)),
+            "xhigh": min(12288, max(4096, max_tokens - reserve_out)),
+            "max": max(8192, max_tokens - reserve_out),
         }
         budget = level_budgets[effort]
 
     if max_tokens > 96:
-        budget = min(budget, max_tokens - 64)
+        budget = min(budget, max_tokens - min(6144, max(64, max_tokens // 4)))
     return True, effort, budget
 
 
@@ -193,11 +194,20 @@ def parse_tool_call_payload(raw_json: str, index: int, for_stream: bool) -> dict
     name = "unknown_tool"
     args_str = "{}"
     try:
-        obj = json.loads(raw_json)
+        # strict=False accepts literal newlines/tabs emitted inside multi-line bash heredoc tool strings
+        # and re-serializes them below into 100% strict RFC-8259 JSON!
+        obj = json.loads(raw_json, strict=False)
         if isinstance(obj, dict):
             name = str(obj.get("name", name))
             args = obj.get("arguments", {})
-            args_str = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            if isinstance(args, str):
+                try:
+                    args_parsed = json.loads(args, strict=False)
+                    args_str = json.dumps(args_parsed, ensure_ascii=False)
+                except Exception:
+                    args_str = args
+            else:
+                args_str = json.dumps(args, ensure_ascii=False)
     except Exception:
         args_str = json.dumps({"_raw": raw_json}, ensure_ascii=False)
     tc = {
@@ -469,60 +479,23 @@ def make_handler(chat_template_fn):
                         local_q: deque[int] = deque()
                         c_batch = (ctypes.c_int32 * 32)()
 
-                        tool_raw_buf = ""
-                        tool_stream_started = False
-                        tool_stream_idx = 0
-                        tool_scan_pos = 0
-                        tool_emit_pos = 0
-                        tool_brace_depth = 0
-                        tool_in_str = False
-                        tool_esc = False
-                        tool_args_done = False
+                        tool_seg_ids: list[int] = []
 
                         def flush_tool_if_pending():
-                            nonlocal seg_ids, seg_prev, tool_calls_emitted
-                            nonlocal tool_raw_buf, tool_stream_started, tool_stream_idx
-                            nonlocal tool_scan_pos, tool_emit_pos, tool_brace_depth, tool_in_str, tool_esc, tool_args_done
-                            if state == "tool":
-                                if seg_ids:
-                                    tail_full = TOKENIZER.decode(seg_ids, skip_special_tokens=True)
-                                    if len(tail_full) > len(seg_prev):
-                                        tool_raw_buf += tail_full[len(seg_prev):]
-                                raw_tool = tool_raw_buf.strip()
+                            nonlocal seg_ids, seg_prev, tool_seg_ids, tool_calls_emitted
+                            if state == "tool" and tool_seg_ids:
+                                raw_tool = TOKENIZER.decode(tool_seg_ids, skip_special_tokens=True).strip()
                                 if raw_tool:
-                                    if tool_stream_started:
-                                        if not tool_args_done and tool_emit_pos < len(tool_raw_buf):
-                                            rem = tool_raw_buf[tool_emit_pos:].rstrip()
-                                            if rem.endswith("}"):
-                                                rem = rem[:-1]
-                                            if rem:
-                                                send_sse(json.dumps({
-                                                    "id": req_id, "object": "chat.completion.chunk",
-                                                    "created": created, "model": MODEL_ID,
-                                                    "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                                        "index": tool_stream_idx,
-                                                        "function": {"arguments": rem},
-                                                    }]}, "finish_reason": None}],
-                                                }, ensure_ascii=False))
-                                    else:
-                                        tc = parse_tool_call_payload(raw_tool, tool_calls_emitted, for_stream=True)
-                                        tool_calls_emitted += 1
-                                        ev = {
-                                            "id": req_id, "object": "chat.completion.chunk",
-                                            "created": created, "model": MODEL_ID,
-                                            "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": None}],
-                                        }
-                                        send_sse(json.dumps(ev, ensure_ascii=False))
+                                    tc = parse_tool_call_payload(raw_tool, tool_calls_emitted, for_stream=True)
+                                    tool_calls_emitted += 1
+                                    send_sse(json.dumps({
+                                        "id": req_id, "object": "chat.completion.chunk",
+                                        "created": created, "model": MODEL_ID,
+                                        "choices": [{"index": 0, "delta": {"tool_calls": [tc]}, "finish_reason": None}],
+                                    }, ensure_ascii=False))
+                            tool_seg_ids = []
                             seg_ids = []
                             seg_prev = ""
-                            tool_raw_buf = ""
-                            tool_stream_started = False
-                            tool_scan_pos = 0
-                            tool_emit_pos = 0
-                            tool_brace_depth = 0
-                            tool_in_str = False
-                            tool_esc = False
-                            tool_args_done = False
 
                         for step in range(max_tokens):
                             if tok < 0 or tok in EOS_IDS:
@@ -548,6 +521,8 @@ def make_handler(chat_template_fn):
                                     elif tid == CTRL_TOOL_END:
                                         flush_tool_if_pending()
                                         state = "content"
+                                    elif state == "tool":
+                                        tool_seg_ids.append(tid)
                                     else:
                                         seg_ids.append(tid)
                                         full_text = TOKENIZER.decode(seg_ids, skip_special_tokens=True)
@@ -577,67 +552,6 @@ def make_handler(chat_template_fn):
                                                         "choices": [{"index": 0, "delta": {field: delta}, "finish_reason": None}],
                                                     }
                                                     send_sse(json.dumps(ev, ensure_ascii=False))
-                                            elif state == "tool" and delta:
-                                                tool_raw_buf += delta
-                                                if not tool_stream_started:
-                                                    m = TOOL_STREAM_PREFIX_RE.match(tool_raw_buf)
-                                                    if m:
-                                                        tool_name = json.loads(m.group(1))
-                                                        tool_stream_idx = tool_calls_emitted
-                                                        tool_calls_emitted += 1
-                                                        tool_stream_started = True
-                                                        tool_scan_pos = m.start(2)
-                                                        tool_emit_pos = m.start(2)
-                                                        tool_brace_depth = 0
-                                                        tool_in_str = False
-                                                        tool_esc = False
-                                                        tool_args_done = False
-                                                        send_sse(json.dumps({
-                                                            "id": req_id, "object": "chat.completion.chunk",
-                                                            "created": created, "model": MODEL_ID,
-                                                            "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                                                "index": tool_stream_idx,
-                                                                "id": f"call_{uuid.uuid4().hex[:16]}",
-                                                                "type": "function",
-                                                                "function": {"name": tool_name, "arguments": ""},
-                                                            }]}, "finish_reason": None}],
-                                                        }, ensure_ascii=False))
-                                                if tool_stream_started and not tool_args_done:
-                                                    n_buf = len(tool_raw_buf)
-                                                    i = tool_scan_pos
-                                                    while i < n_buf:
-                                                        ch = tool_raw_buf[i]
-                                                        if tool_in_str:
-                                                            if tool_esc:
-                                                                tool_esc = False
-                                                            elif ch == "\\":
-                                                                tool_esc = True
-                                                            elif ch == '"':
-                                                                tool_in_str = False
-                                                        else:
-                                                            if ch == '"':
-                                                                tool_in_str = True
-                                                            elif ch == "{":
-                                                                tool_brace_depth += 1
-                                                            elif ch == "}":
-                                                                tool_brace_depth -= 1
-                                                                if tool_brace_depth == 0:
-                                                                    i += 1
-                                                                    tool_args_done = True
-                                                                    break
-                                                        i += 1
-                                                    tool_scan_pos = i
-                                                    arg_delta = tool_raw_buf[tool_emit_pos:tool_scan_pos]
-                                                    if arg_delta:
-                                                        tool_emit_pos = tool_scan_pos
-                                                        send_sse(json.dumps({
-                                                            "id": req_id, "object": "chat.completion.chunk",
-                                                            "created": created, "model": MODEL_ID,
-                                                            "choices": [{"index": 0, "delta": {"tool_calls": [{
-                                                                "index": tool_stream_idx,
-                                                                "function": {"arguments": arg_delta},
-                                                            }]}, "finish_reason": None}],
-                                                        }, ensure_ascii=False))
                                 else:
                                     seg_ids.append(tid)
                                     full_text = TOKENIZER.decode(seg_ids, skip_special_tokens=True)
@@ -690,7 +604,7 @@ def make_handler(chat_template_fn):
                                 else:
                                     tok = ENGINE.lib.spark_decode_step(ENGINE_HANDLE, tid, temperature, top_p, top_k)
 
-                        if not client_disconnected and is_chat and state == "tool" and (seg_ids or tool_raw_buf):
+                        if not client_disconnected and is_chat and state == "tool" and tool_seg_ids:
                             try:
                                 flush_tool_if_pending()
                             except (BrokenPipeError, ConnectionResetError):
