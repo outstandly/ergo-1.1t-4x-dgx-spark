@@ -200,19 +200,25 @@ def main():
     out_base = Path(args.out)
     cfg = json.loads((src_dir / "config.json").read_text())
 
+    meta_files = (
+        "config.json",
+        "generation_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "quantization_details.json",
+        "chat_template.jinja",
+    )
     out_dirs = []
     for r in range(args.world):
         d = out_base / f"rank_{r}"
         d.mkdir(parents=True, exist_ok=True)
-        for meta_file in ("config.json", "generation_config.json", "tokenizer.json",
-                          "tokenizer_config.json", "quantization_details.json"):
+        for meta_file in meta_files:
             if (src_dir / meta_file).exists():
                 shutil.copy2(src_dir / meta_file, d / meta_file)
         out_dirs.append(d)
 
-    # Also copy metadata to out_base so config.json exists at root
-    for meta_file in ("config.json", "generation_config.json", "tokenizer.json",
-                      "tokenizer_config.json", "quantization_details.json"):
+    # Also copy metadata to out_base so config.json, tokenizer.json & chat_template.jinja exist at root
+    for meta_file in meta_files:
         if (src_dir / meta_file).exists():
             shutil.copy2(src_dir / meta_file, out_base / meta_file)
 

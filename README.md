@@ -1,8 +1,10 @@
-# SparkEngine
+# Ergo 1.1T on 4× NVIDIA DGX Spark — 80–92.6 tok/s Decode, 323k tok/s Cached Prefill & 1M Context
 
-**Bare-metal C++20/CUDA + direct `libibverbs` RoCEv2 distributed inference engine for multi-node NVIDIA DGX Spark (`GB10`, `sm_121`) clusters** — built from scratch for **zero quality loss**, **`1,048,576` (`1M`) token context**, and **80–92.6 tok/s single-stream decode** on **Amazon Ergo 1.1T** (`1.1T` total / `55B` active MoE, `256` routed experts @ `2.50 bpw` EXL3 MCG + `Ergo-dspark`).
+A **complete, standalone bare-metal C++20/CUDA + direct `libibverbs` RoCEv2 distributed inference engine (`SparkEngine`)** purpose-built to run **Amazon Ergo 1.1T** (`1.1T` total / `55B` active MoE, `256` routed experts @ `2.50 bpw` EXL3 MCG + `Ergo-dspark`) at hardware-roof speed across **4× NVIDIA DGX Spark (`GB10`, `sm_121`)** nodes.
 
-No Python hot path, no PyTorch, no NCCL, and no lossy target-model shortcuts: exact FP32 spherical residuals and RMSNorms, exact BF16 sigmoid top-8 router, exact BF16 512-window local KV rings, dynamic per-head-token FP8 global KV cache (`cos = 0.99968`), and 100% mathematically lossless speculative tree verification for both greedy (`temperature = 0`) and stochastic (`temperature > 0`) sampling.
+- **Ready to clone, build, and run directly:** Nothing to patch into vLLM, SGLang, or external Docker images — this repository contains the entire C++20/CUDA engine, EXL3 Tensor Core kernels, `libibverbs` RoCEv2 RDMA communicator, `Ergo-dspark` speculative tree/chain engine, pre-sharding tool, and OpenAI-compatible HTTP/SSE server.
+- **Zero quality loss:** No Python hot path, no PyTorch, no NCCL, and no lossy target-model shortcuts — exact FP32 spherical residuals and RMSNorms, exact BF16 sigmoid top-8 router, exact BF16 512-window local KV rings, dynamic per-head-token FP8 global KV cache (`cos = 0.99968`), and 100% mathematically lossless speculative tree verification for both greedy (`temperature = 0`) and stochastic (`temperature > 0`) sampling.
+- **Full thinking / reasoning control:** Official `chat_template.jinja` thinking (`<ctrl1>..<ctrl2>`) is enabled by default with per-request `reasoning_effort` (`off`, `low`, `medium`, `high`, `max`).
 
 ---
 
@@ -39,6 +41,100 @@ Standalone EXL3 MCG kernel microbenchmarks (`./build/test_exl3` on a single GB10
 
 ---
 
+## Step-by-Step Setup on 4× NVIDIA DGX Spark
+
+All file paths should match across the 4 nodes (e.g. `~/ergo-1.1t-4x-dgx-spark`, `~/ergo-sharded`, `~/ergo-dspark`).
+
+### 1. Prerequisites
+- **4× NVIDIA DGX Spark** (or ASUS Ascent GX10 — same 128 GB `GB10` board) with CUDA (`nvcc` supporting `sm_121`), CMake `>= 3.24`, and `libibverbs-dev`:
+  ```bash
+  sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build libibverbs-dev python3-pip
+  pip3 install --user numpy tokenizers jinja2 huggingface_hub
+  ```
+- **100 GbE RoCEv2 network:** Assign static IPs (e.g. `10.0.40.1` .. `10.0.40.4`), `MTU 9000`, IPv6 disabled on the RoCE profile so IPv4 RoCEv2 lands consistently on **GID index `3`** (`rocep1s0f0`) across all 4 nodes.
+- **Disable the ConnectX-7 PCIe hotplug trigger on all 4 nodes** before rebooting individual machines:
+  ```bash
+  sudo mv /etc/nvidia/cx7-hotplug-enabled /root/cx7-hotplug-enabled.backup 2>/dev/null || true
+  ```
+
+### 2. Clone & Build on All 4 Sparks
+```bash
+git clone https://github.com/outstandly/ergo-1.1t-4x-dgx-spark.git ~/ergo-1.1t-4x-dgx-spark
+cd ~/ergo-1.1t-4x-dgx-spark
+
+export PATH=/usr/local/cuda/bin:$PATH
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DSPARK_CUDA_ARCH=121
+cmake --build build -j8
+```
+
+Verify the CUDA kernels on any node:
+```bash
+./build/test_ergo_ops
+./build/test_attention
+./build/test_exl3
+```
+
+### 3. Download Checkpoints & Pre-Shard (`~91 GiB` per Spark)
+1. Download **`Amazon-FMR/Ergo-dspark`** (`~6.5 GB`) onto all 4 nodes at `~/ergo-dspark`:
+   ```bash
+   huggingface-cli download Amazon-FMR/Ergo-dspark --local-dir ~/ergo-dspark
+   ```
+2. Download **`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`** (`~390 GB`) onto **one** Spark (or an external NVMe), then split it into 4 per-rank TP4+EP4 directories (`rank_0`..`rank_3`, `~91 GiB` each — saving `~300 GB` of disk per node and cutting cold boot to `~104 s`):
+   ```bash
+   huggingface-cli download Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks --local-dir ~/Ergo-1.1T-EXL3-4x-DGX-Sparks
+
+   python3 ~/ergo-1.1t-4x-dgx-spark/tools/shard_ergo.py \
+       --src ~/Ergo-1.1T-EXL3-4x-DGX-Sparks \
+       --out ~/ergo-sharded \
+       --world 4
+   ```
+3. Copy each rank's `~91 GiB` shard + root tokenizer/config metadata over 100 GbE (`10.0.40.1`..`10.0.40.4`):
+   ```bash
+   NODES=("10.0.40.1" "10.0.40.2" "10.0.40.3" "10.0.40.4")
+   for r in 0 1 2 3; do
+       ip="${NODES[$r]}"
+       ssh "$ip" "mkdir -p ~/ergo-sharded/rank_${r}"
+       rsync -a ~/ergo-sharded/*.json ~/ergo-sharded/*.jinja "${ip}:~/ergo-sharded/" 2>/dev/null || true
+       rsync -a --info=progress2 ~/ergo-sharded/rank_${r}/ "${ip}:~/ergo-sharded/rank_${r}/"
+   done
+   ```
+   *(Note: `SparkEngine` can also load directly from a full unsharded `~/Ergo-1.1T-EXL3-4x-DGX-Sparks` directory on every node if you skip pre-sharding — it slices TP4/EP4 tensors automatically at startup.)*
+
+### 4. Launch the 4-Spark OpenAI API Server (`1M` Context)
+Run on Rank 0 (`10.0.40.1`, with passwordless SSH to Ranks 1–3):
+```bash
+cd ~/ergo-1.1t-4x-dgx-spark
+SPARK_NODES="10.0.40.1 10.0.40.2 10.0.40.3 10.0.40.4" \
+MASTER_IP="10.0.40.1" \
+HCA="rocep1s0f0" \
+GID=3 \
+MAX_SEQ=1048576 \
+CHUNK=8192 \
+PORT=8888 \
+./tools/launch_4spark.sh ~/ergo-sharded
+```
+
+### 5. Query the OpenAI-Compatible API (`off` | `low` | `medium` | `high` | `max` Thinking)
+```bash
+curl http://127.0.0.1:8888/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Ergo-1.1T-EXL3",
+    "messages": [{"role": "user", "content": "Design a lock-free MPMC ring buffer in C++20."}],
+    "reasoning_effort": "medium",
+    "max_tokens": 2048,
+    "temperature": 0.6,
+    "stream": true
+  }'
+```
+
+Live endpoints exposed on Rank 0:
+- `POST /v1/chat/completions` & `POST /v1/completions` (streaming SSE & non-streaming, tool calls, reasoning content split)
+- `GET /v1/models`, `GET /health`, `GET /v1/stats`
+- `POST /debug/config` (live runtime tuning for `profile`, `dspark_conf`, `tree_nodes`, `enable_thinking`)
+
+---
+
 ## Key Architecture & Optimizations
 
 ### 1. Register-Level EXL3 MCG Tensor Core Kernels (`src/kernels/exl3_mcg.cu`)
@@ -69,7 +165,7 @@ Standalone EXL3 MCG kernel microbenchmarks (`./build/test_exl3` on a single GB10
 ## Repository Structure
 
 ```text
-spark-engine/
+ergo-1.1t-4x-dgx-spark/
 ├── CMakeLists.txt                 # C++20 / CUDA (sm_121 default) + libibverbs build
 ├── include/spark/
 │   ├── comm.h                     # Pluggable distributed communicator interface
@@ -107,63 +203,7 @@ spark-engine/
 
 ---
 
-## Setup & Usage on 4× DGX Spark
-
-### 1. Prerequisites
-- 4× NVIDIA DGX Spark (`GB10`, CUDA 12.8+ / 13.x with `sm_121` support, `libibverbs-dev`).
-- Switched 100 GbE RoCEv2 fabric (`MTU 9000`, consistent IPv4 RoCEv2 GID index `3` on `rocep1s0f0`, e.g. `10.0.40.1`..`10.0.40.4`).
-- Disable CX7 PCIe hotplug trigger on all nodes (`sudo mv /etc/nvidia/cx7-hotplug-enabled /root/cx7-hotplug-enabled.backup`).
-
-### 2. Build on All 4 Nodes
-```bash
-export PATH=/usr/local/cuda/bin:$PATH
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DSPARK_CUDA_ARCH=121
-cmake --build build -j8
-```
-
-### 3. Run Hardware & Numerical Unit Tests
-```bash
-./build/test_ergo_ops
-./build/test_attention
-./build/test_exl3
-```
-
-### 4. Pre-Shard Checkpoint Once Per Rank (Optional, Recommended for Fast ~104s Cold Boot)
-```bash
-python3 tools/shard_ergo.py \
-    --src ~/Ergo-1.1T-EXL3-4x-DGX-Sparks \
-    --dst ~/ergo-sharded \
-    --rank 0 --world 4   # run with --rank 0..3 on each corresponding Spark
-```
-
-### 5. Launch the 4-Spark OpenAI API Server (`1M` Context)
-```bash
-SPARK_NODES="10.0.40.1 10.0.40.2 10.0.40.3 10.0.40.4" \
-MAX_SEQ=1048576 \
-CHUNK=8192 \
-PORT=8888 \
-./tools/launch_4spark.sh ~/ergo-sharded
-```
-
-### 6. Query with Adjustable Reasoning Effort (`off` | `low` | `medium` | `high` | `max`)
-Thinking (`<ctrl1>..<ctrl2>`) is enabled by default (`DEFAULT_ENABLE_THINKING = True`) using Ergo's official `chat_template.jinja`, and can be controlled per request via `reasoning_effort` or `chat_template_kwargs.enable_thinking`:
-
-```bash
-curl http://127.0.0.1:8888/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Ergo-1.1T-EXL3",
-    "messages": [{"role": "user", "content": "Design a lock-free MPMC ring buffer in C++20."}],
-    "reasoning_effort": "medium",
-    "max_tokens": 2048,
-    "temperature": 0.6,
-    "stream": true
-  }'
-```
-
----
-
 ## License & Attribution
 
-- **SparkEngine source code:** MIT License.
+- **SparkEngine source code:** MIT License ([`LICENSE`](LICENSE)).
 - **Model checkpoints:** Ensure compliance with the upstream licenses for [`Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks`](https://huggingface.co/Mia-AiLab/Ergo-1.1T-EXL3-4x-DGX-Sparks) and [`Amazon-FMR/Ergo-dspark`](https://huggingface.co/Amazon-FMR/Ergo-dspark).
