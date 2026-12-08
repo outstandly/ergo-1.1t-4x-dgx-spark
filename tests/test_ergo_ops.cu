@@ -361,8 +361,26 @@ int main() {
                     return 1;
                 }
             }
+            if (!std::isfinite(pkt[2])) {
+                std::printf("[FAIL] sample_multirow_summary_f32 non-finite Gumbel max pkt[2]=%f\n", pkt[2]);
+                return 1;
+            }
         }
-        std::printf("[PASS] sample_multirow_summary_f32 (exact row_max, sum_exp & Top-64)\n");
+        // Stress-test 256 seeds (~151M Gumbel draws) to guarantee zero IEEE-754 u==1.0f -> +inf rounding!
+        for (uint64_t sd = 1; sd <= 256; ++sd) {
+            kernels::sample_multirow_summary_f32(d_log.as<float>(), T, V, 1000, 1.0f,
+                                                 sd * 0x9E3779B97F4A7C15ull, d_sum.as<float>(), stream);
+            cudaMemcpy(sum_got.data(), d_sum.data(), d_sum.bytes(), cudaMemcpyDeviceToHost);
+            for (int r = 0; r < T; ++r) {
+                float bg = sum_got[r * kernels::SAMPLE_SUMMARY_FLOATS + 2];
+                if (!std::isfinite(bg)) {
+                    std::printf("[FAIL] Gumbel +inf detected at seed=%llu row=%d bg=%f\n",
+                                static_cast<unsigned long long>(sd), r, bg);
+                    return 1;
+                }
+            }
+        }
+        std::printf("[PASS] sample_multirow_summary_f32 (exact row_max, sum_exp, Top-64 & 151M finite Gumbel draws)\n");
     }
 
     cudaStreamDestroy(stream);

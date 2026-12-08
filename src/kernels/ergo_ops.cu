@@ -1316,7 +1316,9 @@ __device__ __forceinline__ float philox_gumbel(uint64_t seed, int row, int globa
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
     z = z ^ (z >> 31);
-    float u = (static_cast<float>(z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    // Use 23-bit integer [0 .. 8,388,607] so (n + 0.5f) is 100% exact in IEEE-754 FP32 24-bit significand
+    // and u <= 0.99999994f strictly < 1.0f (prevents round-to-even u == 1.0f -> -log(-log(1)) == +inf!).
+    float u = fminf((static_cast<float>(z >> 41) + 0.5f) * (1.0f / 8388608.0f), 0.99999994f);
     return -logf(-logf(u));
 }
 
